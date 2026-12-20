@@ -87,7 +87,7 @@ impl FromStr for DeviceId {
         let mut s = text.trim().trim_end_matches('=').to_ascii_uppercase();
         // 常见的手误，Syncthing 自己也接受。
         s = s.replace('0', "O").replace('1', "I").replace('8', "B");
-        s = s.replace('-', "").replace(' ', "");
+        s = s.replace(['-', ' '], "");
 
         let body = match s.len() {
             56 => unluhnify(&s)?,
