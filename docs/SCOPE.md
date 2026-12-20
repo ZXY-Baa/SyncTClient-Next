@@ -1,0 +1,31 @@
+# v0.1 范围
+
+目标：**Windows 上，与官方 Syncthing 对端跑通普通双向同步 + 占位符按需取回 +
+安全释放**。CLI + 配置文件驱动，没有界面。
+
+## 做
+
+| 块 | 内容 |
+|---|---|
+| 身份 | ECDSA P-384 自签证书、DeviceId；首次运行生成并保存 |
+| 传输 | TCP 22000（监听 + 发起）；TLS 双向验证书；Hello、ClusterConfig；对端地址手写 |
+| 协议 | 帧（含 LZ4）、Index / IndexUpdate / Request / Response / Ping / Close；块大小与块哈希；版本向量 |
+| 同步 | 本地扫描 → 算块 → 版本 +1 → 通告；对端索引 → 落盘；删除同步；真冲突保留双方 |
+| 占位符 | 对端新文件 → 占位符；读取 → FETCH_DATA → 拉块 → 校验 → 交付 |
+| 释放 / 固定 | 释放空间 → 脱水；始终保留 → 拉取；缓存上限 + 驱逐证明 |
+| 崩溃恢复 | SQLite WAL + 原子写 + 启动对账 |
+
+## 不做（v0.1）
+
+托盘 / 图形界面；QUIC；Relay；本地 / 全局发现；多设备并发；`.stversions`
+版本保留；忽略规则；缩略图；资源管理器扩展；更新检查；Linux / macOS / 鸿蒙；
+旧数据导入。
+
+## 里程碑
+
+1. `stc-protocol`：DeviceId、版本向量、块列表（纯逻辑 + 测试）
+2. `identity` + TLS，和官方 Syncthing 握手、Hello、ClusterConfig
+3. `index` + `folder`：扫描、通告、拉取、原子写——双向普通同步
+4. Windows Cloud Files 适配器：占位符 + 按需取回（FETCH_DATA）
+5. 固定 / 释放 / 驱逐证明 / 缓存上限 / 崩溃恢复
+6. 之后：托盘 UI、发现 / 中继 / QUIC、其他平台

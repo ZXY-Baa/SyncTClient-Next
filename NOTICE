@@ -1,0 +1,5 @@
+SyncTClient Next
+
+An independent Rust implementation of a Syncthing-compatible client.
+Its behaviour follows the original SyncTClient (Apache-2.0) as a compatibility
+reference; no code is shared.
