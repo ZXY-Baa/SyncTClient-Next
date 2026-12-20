@@ -117,7 +117,7 @@ mod tests {
         assert_eq!(list.blocks[0].offset, 0);
         assert_eq!(list.blocks[0].size, 0);
         assert_eq!(list.blocks[0].hash, sha256(b""));
-        assert_eq!(list.blocks_hash, list.blocks[0].hash);
+        assert_eq!(list.blocks_hash, sha256(&list.blocks[0].hash));
     }
 
     #[test]
