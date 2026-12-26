@@ -29,6 +29,16 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        "hydrate" => match cfapi::hydrate_placeholder(path) {
+            Ok(()) => {
+                println!("CfHydratePlaceholder 已调用: {}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("水合失败：{e}");
+                ExitCode::from(1)
+            }
+        },
         state => {
             let pin_state = match state {
                 "pin" => CF_PIN_STATE_PINNED,

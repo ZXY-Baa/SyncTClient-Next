@@ -8,6 +8,7 @@ use stc_folder::engine::{FetchJob, PlaceholderHost};
 use stc_protocol::messages::FileInfo;
 
 use crate::cfapi::{self, CallbackEvent, CallbackState};
+use crate::watcher::FsWatcher;
 
 /// CFAPI 宿主：引擎通过它建占位符、取水合请求、把数据交回 Windows，
 /// 以及缓存驱逐时的脱水和固定状态查询。
@@ -18,6 +19,8 @@ pub struct CfHost {
     pub events: Receiver<CallbackEvent>,
     /// 平台/用户自己脱水完的文件名，等引擎来取。
     dehydrated: Vec<String>,
+    /// 文件系统变化通知（属性 / 名字 / 大小 / mtime）。
+    watcher: Option<FsWatcher>,
 }
 
 impl CfHost {
@@ -28,12 +31,14 @@ impl CfHost {
         state: Arc<CallbackState>,
         events: Receiver<CallbackEvent>,
     ) -> Self {
+        let watcher = FsWatcher::start(&root);
         Self {
             root,
             connection_key,
             state,
             events,
             dehydrated: Vec::new(),
+            watcher,
         }
     }
 
@@ -114,5 +119,20 @@ impl PlaceholderHost for CfHost {
 
     fn take_dehydrated(&mut self) -> Vec<String> {
         std::mem::take(&mut self.dehydrated)
+    }
+
+    fn take_fs_dirty(&mut self) -> bool {
+        self.watcher.as_ref().is_some_and(FsWatcher::take_dirty)
+    }
+
+    fn hydrate(&mut self, name: &str) -> Result<(), String> {
+        // 不能在引擎线程里同步调：CfHydratePlaceholder 会等 FETCH_DATA，而那个
+        // 回调要由引擎线程处理 —— 自己把自己锁死。丢到单独线程去调。
+        let path = self.path_of(name);
+        std::thread::spawn(move || match cfapi::hydrate_placeholder(&path) {
+            Ok(()) => println!("[winfs] CfHydratePlaceholder 返回 OK：{}", path.display()),
+            Err(e) => println!("[winfs] CfHydratePlaceholder 失败（{}）：{e}", path.display()),
+        });
+        Ok(())
     }
 }

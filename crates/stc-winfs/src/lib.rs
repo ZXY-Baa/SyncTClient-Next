@@ -7,6 +7,8 @@ pub mod cfapi;
 #[cfg(windows)]
 pub mod host;
 #[cfg(windows)]
+pub mod watcher;
+#[cfg(windows)]
 pub mod winrt_reg;
 
 #[cfg(windows)]

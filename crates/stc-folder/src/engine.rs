@@ -3,7 +3,7 @@
 //! 第一版很直白：单线程，一块一块地要；收到对端的索引就记下来，
 //! 缺的文件排进队列，处理完当前帧后依次拉。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -76,6 +76,16 @@ pub trait PlaceholderHost {
     /// 水合完成后把 UNPINNED 清回 unspecified（不然刚读过的文件会被当成要释放）。
     fn clear_unpinned(&mut self, _name: &str) {}
 
+    /// 「始终保留」的占位符：主动把内容拉下来。
+    fn hydrate(&mut self, _name: &str) -> Result<(), String> {
+        Err("这个宿主不支持主动水合".to_owned())
+    }
+
+    /// 文件系统 watcher 攒到的变化（属性 / 名字 / 大小 / mtime）？没有宿主就看不了。
+    fn take_fs_dirty(&mut self) -> bool {
+        false
+    }
+
     /// 把一个已水合的文件脱水（缓存上限驱逐用）。
     fn dehydrate(&mut self, _name: &str) -> Result<(), String> {
         Err("这个宿主不支持脱水".to_owned())
@@ -120,6 +130,11 @@ pub struct FolderSync {
     hydrated: HashMap<String, (i64, i64)>,
     /// 驱逐失败/暂不能驱逐的文件，到这个时刻之前不再试。
     evict_retry: HashMap<String, Instant>,
+    /// 已经为「始终保留」发过水合请求的文件（别每轮重复发）。
+    pin_hydrate_requested: HashSet<String>,
+    /// 用户点了「释放空间」（UNPINNED）还没成功脱水的文件 —— 重试要记住，
+    /// 不能只靠 watcher 那一轮的 dirty 标志（那次可能因为「文件在用」失败）。
+    user_release_pending: HashSet<String>,
 }
 
 impl FolderSync {
@@ -152,6 +167,8 @@ impl FolderSync {
             cache_limit: 0,
             hydrated: HashMap::new(),
             evict_retry: HashMap::new(),
+            pin_hydrate_requested: HashSet::new(),
+            user_release_pending: HashSet::new(),
         }
     }
 
@@ -311,13 +328,23 @@ impl FolderSync {
         self.begin(poll_timeout)?;
         self.reconcile_startup(host);
         let started = Instant::now();
+        let mut last_scan = Instant::now();
 
         loop {
             while let Some(job) = host.next_fetch() {
                 self.serve_fetch(&job, host)?;
             }
             self.apply_dehydrated(host)?;
-            self.evict_if_needed(host)?;
+
+            // 文件系统 watcher 攒到的变化（属性 / 名字 / 大小 / mtime）才扫盘；
+            // 每 5 秒兜底扫一次，防漏事件。
+            let dirty = host.take_fs_dirty();
+            if dirty || last_scan.elapsed() >= Duration::from_secs(5) {
+                self.tick()?;
+                self.hydrate_pinned(host)?;
+                last_scan = Instant::now();
+            }
+            self.evict_if_needed(host, dirty)?;
 
             match self.conn.read_frame() {
                 Ok(frame) => {
@@ -333,9 +360,6 @@ impl FolderSync {
                         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                     ) =>
                 {
-                    self.tick()?;
-                    self.apply_dehydrated(host)?;
-                    self.evict_if_needed(host)?;
                     if let Some(limit) = duration {
                         if started.elapsed() >= limit {
                             break;
@@ -472,7 +496,34 @@ impl FolderSync {
         if done >= total {
             self.hydrated
                 .insert(job.name.clone(), (now_millis(), file_size));
+            self.pin_hydrate_requested.remove(&job.name);
+            self.user_release_pending.remove(&job.name);
             host.clear_unpinned(&job.name);
+        }
+        Ok(())
+    }
+
+    /// 「始终保留在此设备上」点了之后：PINNED 的占位符要把内容拉下来。
+    /// Windows 只设 PINNED 属性，不会自己去读 —— 按文档这步得 provider 做。
+    fn hydrate_pinned(&mut self, host: &mut dyn PlaceholderHost) -> Result<(), FolderError> {
+        let entries = self.store.all_local()?;
+        for file in entries {
+            if file.deleted || file.r#type == FileInfoType::Directory as i32 {
+                continue;
+            }
+            if host.is_hydrated(&file.name) || !host.is_pinned(&file.name) {
+                continue;
+            }
+            if self.pin_hydrate_requested.contains(&file.name) {
+                continue;
+            }
+            match host.hydrate(&file.name) {
+                Ok(()) => {
+                    self.pin_hydrate_requested.insert(file.name.clone());
+                    println!("[水合] {}：已固定（始终保留），主动拉内容", file.name);
+                }
+                Err(e) => println!("[水合] {}：已固定但主动水合失败：{e}", file.name),
+            }
         }
         Ok(())
     }
@@ -531,7 +582,11 @@ impl FolderSync {
     }
 
     /// 缓存超过上限时，从最久没水合的开始，把「证明可以安全放掉」的文件脱水。
-    fn evict_if_needed(&mut self, host: &mut dyn PlaceholderHost) -> Result<(), FolderError> {
+    fn evict_if_needed(
+        &mut self,
+        host: &mut dyn PlaceholderHost,
+        check_unpinned: bool,
+    ) -> Result<(), FolderError> {
 
         let mut used = self.hydrated_bytes();
         let over_limit = self.cache_limit > 0 && used > self.cache_limit;
@@ -547,7 +602,11 @@ impl FolderSync {
         for (name, _) in candidates {
             // 两个来源：缓存超限（最久没水合的先），或用户点了「释放空间」
             // （Windows 只把文件设成 UNPINNED，脱水得由我们来做）。
-            let user_release = host.is_unpinned(&name);
+            // watcher 那一轮看到 UNPINNED 就记下来；以后每轮都记得它（重试）。
+            if check_unpinned && host.is_unpinned(&name) {
+                self.user_release_pending.insert(name.clone());
+            }
+            let user_release = self.user_release_pending.contains(&name);
             let need_evict = user_release || (over_limit && used > self.cache_limit);
             if !need_evict {
                 continue;
@@ -573,6 +632,7 @@ impl FolderSync {
                         used -= bytes;
                     }
                     self.evict_retry.remove(&name);
+                    self.user_release_pending.remove(&name);
                     self.report.evicted += 1;
                     println!("[缓存] 驱逐 {name}（缓存 {used} 字节 / 上限 {}）", self.cache_limit);
                 }

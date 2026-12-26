@@ -47,6 +47,18 @@
     标准右键「始终保留在此设备上」「释放空间」。实测这台 Win11 26300 未打包直接 Register 成功
     （不必 sparse MSIX）；失败时退回 `CfRegisterSyncRoot`（只有占位符/水合）
   - 「释放空间」动词只把文件设成 `FILE_ATTRIBUTE_UNPINNED`，不会自己脱水 → 引擎看到「已水合 + UNPINNED」
-    就做驱逐证明并 `CfDehydratePlaceholder`；水合完成后把 UNPINNED 清回 unspecified；
+    就做驱逐证明并 `CfDehydratePlaceholder`；水合完成后把 UNPINNED 清回 unspecified（有 PINNED 时不能清：
+    `CfSetPinState(Unspecified)` 会把刚点上的 PINNED 一并清掉）；
     `NOTIFY_DEHYDRATE` → `ACK_DEHYDRATE` 回调表已注册（provider 自己发起的脱水实测不会再回来）
+  - 文件系统 watcher（`FindFirstChangeNotificationW`）：属性 / 名字 / 大小 / mtime 变了才扫盘，5 秒兜底；
+    「释放空间」的 UNPINNED 就是 watcher 报上来的（之前是 200ms 全量轮询）。没成功脱水的 UNPINNED
+    记在 `user_release_pending` 里重试（「文件在用」失败后不能丢）
+  - 「始终保留」的占位符：看到 PINNED + 还没内容 → 主动 `CfHydratePlaceholder` 拉内容。
+    坑：在引擎线程里同步调会把自己锁死（它等 FETCH_DATA，而回调要引擎线程处理）→ 丢给单独线程调
 - [ ] 6. 之后：托盘 UI、发现 / 中继 / QUIC、其他平台
+
+## 里程碑 5 还没补的
+
+- 对端更新一个**已有占位符**（或已水合）的文件：`create_placeholder` 见文件在就跳过，不会换版本
+- 占位符模式下的冲突没处理
+- 没有周期性的 `CfReportProviderProgress` 心跳（只有每块之后报一次）

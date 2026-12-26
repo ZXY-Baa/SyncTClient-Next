@@ -678,6 +678,10 @@ pub fn is_unpinned(path: &Path) -> bool {
 pub fn clear_unpinned(path: &Path) -> Result<(), String> {
     use std::os::windows::io::AsRawHandle;
 
+    // 用户刚点了「始终保留」：PINNED 不能清（CfSetPinState(Unspecified) 会连它一起清）。
+    if is_pinned(path) {
+        return Ok(());
+    }
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(path)
@@ -685,4 +689,20 @@ pub fn clear_unpinned(path: &Path) -> Result<(), String> {
     let handle = HANDLE(file.as_raw_handle());
     unsafe { CfSetPinState(handle, CF_PIN_STATE_UNSPECIFIED, CF_SET_PIN_FLAG_NONE, None) }
         .map_err(|e| format!("CfSetPinState(Unspecified)：{e}"))
+}
+
+/// 主动水合一个占位符（PINNED 之后要做的：把内容拉下来）。
+///
+/// 注意旧 C# 实测过：provider 自己调它，FETCH_DATA 可能不被正常服务。
+/// 待实测确认。
+pub fn hydrate_placeholder(path: &Path) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("打开文件失败：{e}"))?;
+    let handle = HANDLE(file.as_raw_handle());
+    unsafe { CfHydratePlaceholder(handle, 0, -1, CF_HYDRATE_FLAG_NONE, None) }
+        .map_err(|e| format!("CfHydratePlaceholder：{e}"))
 }

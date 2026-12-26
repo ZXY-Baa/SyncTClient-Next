@@ -45,7 +45,7 @@ cargo run -p stc-winfs --bin stc-mount -- --addr 127.0.0.1:22000 --dir <身份�
 （ID 形如 `SyncTClientNext!<SID>!<folder>`）。成功后 Explorer 里会有导航栏节点、云状态图标，以及
 「始终保留在此设备上」「释放空间」两个标准右键；WinRT 注册失败才退回 `CfRegisterSyncRoot`
 （只有占位符/水合，没有 Explorer 集成）。「释放空间」只是把文件标成 `UNPINNED`——真正脱水由引擎
-看到「已水合 + UNPINNED」之后做（先过驱逐证明）。
+看到「已水合 + UNPINNED」之后做（先过驱逐证明；watcher 发现属性变化，5 秒兜底扫盘）。反过来，点了「始终保留」的占位符会主动 `CfHydratePlaceholder` 拉内容。
 
 ## 许可证
 
