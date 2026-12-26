@@ -27,7 +27,7 @@
 - [x] 2. `stc-identity` + `stc-transport`：TLS 1.3（ALPN `bep/1.0`）、Hello、
   ClusterConfig —— 对官方 Syncthing v2.2.0 实测通过
 - [x] 3. `index` + `folder`：双向普通同步 —— SQLite 索引（WAL）、扫描、通告、拉取、原子写、删除、目录条目；
-  并发版本按 Syncthing 规则（修改时间新者胜、合并版本向量）出冲突副本；
+  并发版本按 Syncthing 规则（修改时间新者胜、合并版本向量）出冲突副本；修改胜过删除；
   loopback 集成测试 + 对官方 Syncthing v2.2.0 实测通过
 - [ ] 4. Windows Cloud Files 适配器：占位符 + 按需取回（FETCH_DATA）
 - [ ] 5. 固定 / 释放 / 驱逐证明 / 缓存上限 / 崩溃恢复

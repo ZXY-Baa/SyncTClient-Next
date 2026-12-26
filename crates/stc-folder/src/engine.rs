@@ -235,7 +235,7 @@ impl FolderSync {
     fn consider(&mut self, files: &[FileInfo]) -> Result<(), FolderError> {
         for file in files {
             if file.deleted {
-                self.apply_deletion(file)?;
+                self.consider_deletion(file)?;
                 continue;
             }
             if file.r#type == FileInfoType::Directory as i32 {
@@ -326,7 +326,12 @@ impl FolderSync {
             return Ok(Decision::Download);
         };
         if local.deleted {
-            return Ok(Decision::Download);
+            // 本地删掉了：对端版本更新（或并发）时再拉回来；否则本地删除赢。
+            return Ok(match version_of(file).compare(&version_of(&local)) {
+                VersionOrder::Newer => Decision::Download,
+                VersionOrder::Equal | VersionOrder::Older => Decision::Nothing,
+                VersionOrder::Concurrent => Decision::Conflict,
+            });
         }
         let local_version = local
             .version
@@ -384,6 +389,46 @@ impl FolderSync {
         }
 
         Err(FolderError::Data(format!("冲突副本写不出来：{name}")))
+    }
+
+    /// 对端的删除：跟 Syncthing 一样，修改胜过删除。
+    /// 本地版本更新 → 留着（对端会因我们的通告复活它）；并发 → 按胜负规则；
+    /// 对端删的版本更新 → 真删。
+    fn consider_deletion(&mut self, file: &FileInfo) -> Result<(), FolderError> {
+        let Some(local) = self.store.local(&file.name)? else {
+            return Ok(());
+        };
+        if local.deleted {
+            return Ok(());
+        }
+
+        match version_of(file).compare(&version_of(&local)) {
+            VersionOrder::Older => {}
+            VersionOrder::Equal | VersionOrder::Newer => self.apply_deletion(file)?,
+            VersionOrder::Concurrent => {
+                if wins_conflict(&local, file) {
+                    let merged = merge_versions(local.version.as_ref(), file.version.as_ref());
+                    let mut updated = local.clone();
+                    updated.version = Some(merged);
+                    updated.sequence = self.store.next_sequence()?;
+                    self.store.put_local(&updated)?;
+                    println!(
+                        "[冲突] {}：本地版本胜出（对端删了它），合并版本向量并通告",
+                        file.name
+                    );
+                    self.announce(vec![updated])?;
+                } else {
+                    if let Ok(Some(copy)) = self.make_conflict_copy(&file.name) {
+                        println!(
+                            "[冲突] {}：对端的删除胜出，本地版本复制成 {copy}",
+                            file.name
+                        );
+                    }
+                    self.apply_deletion(file)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn apply_deletion(&mut self, file: &FileInfo) -> Result<(), FolderError> {
@@ -678,4 +723,10 @@ fn merge_versions(a: Option<&Vector>, b: Option<&Vector>) -> Vector {
     let va = a.map(VersionVector::from_proto).unwrap_or_default();
     let vb = b.map(VersionVector::from_proto).unwrap_or_default();
     VersionVector::from_counters(va.iter().chain(vb.iter())).to_proto()
+}
+fn version_of(file: &FileInfo) -> VersionVector {
+    file.version
+        .as_ref()
+        .map(VersionVector::from_proto)
+        .unwrap_or_default()
 }

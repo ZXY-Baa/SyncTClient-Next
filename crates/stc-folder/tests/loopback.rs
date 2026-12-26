@@ -4,7 +4,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use stc_folder::engine::FolderSync;
 use stc_folder::store::IndexStore;
@@ -144,6 +144,34 @@ fn loopback_conflict_keeps_both_versions() {
     assert_eq!(read(&b.root, conflict), "BBB");
     assert!(conflict.contains(&b.identity.device_id().short()));
     assert!(b_files.len() >= 2);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_modification_beats_deletion() {
+    let base = temp_base("delete-vs-modify");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    // 先同步出一个两边都有的文件。
+    fs::write(a.root.join("d.txt"), "original").unwrap();
+    sync_once(&a, &b);
+    assert_eq!(read(&b.root, "d.txt"), "original");
+
+    // A 删，B 改（改的修改时间更新）→ 修改应该赢，文件复活。
+    fs::remove_file(a.root.join("d.txt")).unwrap();
+    fs::write(b.root.join("d.txt"), "modified").unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    set_mtime(&b.root.join("d.txt"), now + 3600);
+
+    sync_once(&a, &b);
+
+    assert_eq!(read(&a.root, "d.txt"), "modified");
+    assert_eq!(read(&b.root, "d.txt"), "modified");
 
     let _ = fs::remove_dir_all(&base);
 }
