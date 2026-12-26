@@ -41,6 +41,12 @@ cargo run -p stc-winfs --bin stc-mount -- --addr 127.0.0.1:22000 --dir <身份�
 `--cache-mb N` 设缓存上限：超了就从最久没水合的开始脱水（先过驱逐证明）。`stc-pin <路径> pin|unpin|status`
 用来设/查「始终保留」——固定住的文件不会被驱逐。同步根的注册跨重启保留，退出只断开连接。
 
+`stc-mount` 用 WinRT 的 `StorageProviderSyncRootManager.Register` 注册同步根
+（ID 形如 `SyncTClientNext!<SID>!<folder>`）。成功后 Explorer 里会有导航栏节点、云状态图标，以及
+「始终保留在此设备上」「释放空间」两个标准右键；WinRT 注册失败才退回 `CfRegisterSyncRoot`
+（只有占位符/水合，没有 Explorer 集成）。「释放空间」只是把文件标成 `UNPINNED`——真正脱水由引擎
+看到「已水合 + UNPINNED」之后做（先过驱逐证明）。
+
 ## 许可证
 
 Apache-2.0

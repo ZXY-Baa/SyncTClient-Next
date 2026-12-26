@@ -168,7 +168,11 @@ unsafe extern "system" fn dehydrate_callback(
             return;
         }
         let info = unsafe { &*info };
-        unsafe { ack_dehydrate(info) };
+        println!("[winfs] NOTIFY_DEHYDRATE 收到（transfer_key={}）", info.TransferKey);
+        match unsafe { ack_dehydrate(info) } {
+            Ok(()) => println!("[winfs] ACK_DEHYDRATE 已发"),
+            Err(e) => println!("[winfs] ACK_DEHYDRATE 失败：{e}"),
+        }
 
         let context = info.CallbackContext;
         if context.is_null() {
@@ -570,7 +574,7 @@ pub fn report_progress(connection_key: i64, transfer_key: i64, total: i64, done:
 // ------------------------------------------------------------ 脱水 / 固定
 
 /// 回 `ACK_DEHYDRATE`。用户一按「释放空间」，Windows 就等这个确认。
-unsafe fn ack_dehydrate(info: &CF_CALLBACK_INFO) {
+unsafe fn ack_dehydrate(info: &CF_CALLBACK_INFO) -> Result<(), String> {
     let operation = CF_OPERATION_INFO {
         StructSize: size_of::<CF_OPERATION_INFO>() as u32,
         Type: CF_OPERATION_TYPE_ACK_DEHYDRATE,
@@ -592,9 +596,7 @@ unsafe fn ack_dehydrate(info: &CF_CALLBACK_INFO) {
         },
     };
     let result = unsafe { CfExecute(&operation, &mut parameters) };
-    if let Err(e) = result {
-        println!("[winfs] ACK_DEHYDRATE 失败：{e}");
-    }
+    result.map_err(|e| format!("{e}"))
 }
 
 /// 自己把一个已水合的文件脱水（缓存上限驱逐）。
@@ -624,6 +626,7 @@ pub fn dehydrate_placeholder(path: &Path) -> Result<(), String> {
 const ATTR_OFFLINE: u32 = 0x1000;
 const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 const ATTR_PINNED: u32 = 0x0008_0000;
+const ATTR_UNPINNED: u32 = 0x0010_0000;
 
 /// 这个文件现在有完整内容吗？（占位符有 RecallOnDataAccess / Offline 属性）
 pub fn is_hydrated(path: &Path) -> bool {
@@ -657,4 +660,29 @@ pub fn set_pin_state(path: &Path, state: CF_PIN_STATE) -> Result<(), String> {
     let handle = HANDLE(file.as_raw_handle());
     unsafe { CfSetPinState(handle, state, CF_SET_PIN_FLAG_NONE, None) }
         .map_err(|e| format!("CfSetPinState: {e}"))
+}
+
+/// 用户显式点了「释放空间」吗？（FILE_ATTRIBUTE_UNPINNED 被设上了）
+///
+/// 「释放空间」动词本身只设这个属性，不会自动脱水 —— provider 看到它之后
+/// 自己调 `CfDehydratePlaceholder`（平台这时才发 NOTIFY_DEHYDRATE）。
+pub fn is_unpinned(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.file_attributes() & ATTR_UNPINNED != 0,
+        Err(_) => false,
+    }
+}
+
+/// 把「未固定」清回 unspecified（水合完成后调：读到的东西不该被当成要释放）。
+pub fn clear_unpinned(path: &Path) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("打开文件失败：{e}"))?;
+    let handle = HANDLE(file.as_raw_handle());
+    unsafe { CfSetPinState(handle, CF_PIN_STATE_UNSPECIFIED, CF_SET_PIN_FLAG_NONE, None) }
+        .map_err(|e| format!("CfSetPinState(Unspecified)：{e}"))
 }

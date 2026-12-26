@@ -151,14 +151,32 @@ fn windows_main() -> ExitCode {
     println!("本机 DeviceId: {}", identity.device_id());
     println!("对端 DeviceId: {}", conn.device_id());
 
-    // 注册并连上同步根。
-    if let Err(e) = cfapi::register_sync_root(
+    // 先让 Shell 认识这个同步根（WinRT）：导航栏节点、云状态图标、标准右键
+    // （下载 / 释放空间 / 始终保留）。失败就退回 CfRegisterSyncRoot ——
+    // 那样占位符和水合照样能用，只是 Explorer 不知道。
+    let sid = stc_winfs::winrt_reg::current_user_sid();
+    let sync_root_id = format!("SyncTClientNext!{sid}!{folder}");
+    let display_name = format!("SyncTClient Next - {label}");
+    let winrt = stc_winfs::winrt_reg::register(
         &root,
+        &sync_root_id,
+        &display_name,
+        stc_winfs::winrt_reg::DEFAULT_ICON,
         env!("CARGO_PKG_VERSION"),
-        identity.device_id().as_bytes(),
-    ) {
-        eprintln!("注册同步根失败：{e}");
-        return ExitCode::from(1);
+    );
+    match &winrt {
+        Ok(()) => println!("Shell 注册（WinRT）完成：{sync_root_id}"),
+        Err(e) => {
+            println!("WinRT 注册失败（{e}），退回 CfRegisterSyncRoot（无 Explorer 集成）");
+            if let Err(e2) = cfapi::register_sync_root(
+                &root,
+                env!("CARGO_PKG_VERSION"),
+                identity.device_id().as_bytes(),
+            ) {
+                eprintln!("注册同步根失败：{e2}");
+                return ExitCode::from(1);
+            }
+        }
     }
     let mount = match cfapi::connect_sync_root(&root) {
         Ok(mount) => mount,

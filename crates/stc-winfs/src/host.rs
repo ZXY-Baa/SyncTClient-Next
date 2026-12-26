@@ -98,6 +98,16 @@ impl PlaceholderHost for CfHost {
         cfapi::is_pinned(&self.path_of(name))
     }
 
+    fn is_unpinned(&self, name: &str) -> bool {
+        cfapi::is_unpinned(&self.path_of(name))
+    }
+
+    fn clear_unpinned(&mut self, name: &str) {
+        if let Err(e) = cfapi::clear_unpinned(&self.path_of(name)) {
+            println!("[winfs] 清 UNPINNED 失败（{name}）：{e}");
+        }
+    }
+
     fn dehydrate(&mut self, name: &str) -> Result<(), String> {
         cfapi::dehydrate_placeholder(&self.path_of(name))
     }

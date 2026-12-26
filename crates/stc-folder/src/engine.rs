@@ -67,6 +67,15 @@ pub trait PlaceholderHost {
         false
     }
 
+    /// 用户显式点了「释放空间」吗？Windows 会设 FILE_ATTRIBUTE_UNPINNED，
+    /// 但不会自己脱水——要 provider 看到之后主动调脱水。
+    fn is_unpinned(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// 水合完成后把 UNPINNED 清回 unspecified（不然刚读过的文件会被当成要释放）。
+    fn clear_unpinned(&mut self, _name: &str) {}
+
     /// 把一个已水合的文件脱水（缓存上限驱逐用）。
     fn dehydrate(&mut self, _name: &str) -> Result<(), String> {
         Err("这个宿主不支持脱水".to_owned())
@@ -463,6 +472,7 @@ impl FolderSync {
         if done >= total {
             self.hydrated
                 .insert(job.name.clone(), (now_millis(), file_size));
+            host.clear_unpinned(&job.name);
         }
         Ok(())
     }
@@ -522,13 +532,9 @@ impl FolderSync {
 
     /// 缓存超过上限时，从最久没水合的开始，把「证明可以安全放掉」的文件脱水。
     fn evict_if_needed(&mut self, host: &mut dyn PlaceholderHost) -> Result<(), FolderError> {
-        if self.cache_limit <= 0 {
-            return Ok(());
-        }
+
         let mut used = self.hydrated_bytes();
-        if used <= self.cache_limit {
-            return Ok(());
-        }
+        let over_limit = self.cache_limit > 0 && used > self.cache_limit;
 
         let mut candidates: Vec<(String, i64)> = self
             .hydrated
@@ -539,8 +545,12 @@ impl FolderSync {
 
         let now = Instant::now();
         for (name, _) in candidates {
-            if used <= self.cache_limit {
-                break;
+            // 两个来源：缓存超限（最久没水合的先），或用户点了「释放空间」
+            // （Windows 只把文件设成 UNPINNED，脱水得由我们来做）。
+            let user_release = host.is_unpinned(&name);
+            let need_evict = user_release || (over_limit && used > self.cache_limit);
+            if !need_evict {
+                continue;
             }
             if self.evict_retry.get(&name).is_some_and(|until| *until > now) {
                 continue;
