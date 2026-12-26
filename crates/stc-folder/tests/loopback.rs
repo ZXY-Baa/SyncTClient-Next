@@ -189,6 +189,8 @@ struct FakeHost {
     jobs: VecDeque<FetchJob>,
     transferred: Vec<(String, i64, Vec<u8>)>,
     failed: usize,
+    pinned: Vec<String>,
+    dehydrated: Vec<String>,
 }
 
 impl PlaceholderHost for FakeHost {
@@ -204,6 +206,16 @@ impl PlaceholderHost for FakeHost {
         }
         let zeros = vec![0u8; usize::try_from(file.size).unwrap_or(0)];
         fs::write(&path, zeros).map_err(|e| e.to_string())?;
+        // 像真的占位符一样：修改时间用对端索引里的（驱逐证明要比对 mtime）。
+        {
+            let f = fs::OpenOptions::new().write(true).open(&path).map_err(|e| e.to_string())?;
+            let when = UNIX_EPOCH
+                + Duration::new(
+                    u64::try_from(file.modified_s).unwrap_or(0),
+                    u32::try_from(file.modified_ns.max(0)).unwrap_or(0),
+                );
+            f.set_modified(when).map_err(|e| e.to_string())?;
+        }
         self.created.push(file.name.clone());
         Ok(())
     }
@@ -229,6 +241,15 @@ impl PlaceholderHost for FakeHost {
 
     fn is_cancelled(&self, _job: &FetchJob) -> bool {
         false
+    }
+
+    fn is_pinned(&self, name: &str) -> bool {
+        self.pinned.iter().any(|p| p == name)
+    }
+
+    fn dehydrate(&mut self, name: &str) -> Result<(), String> {
+        self.dehydrated.push(name.to_owned());
+        Ok(())
     }
 }
 
@@ -282,12 +303,14 @@ fn loopback_placeholder_mode_hydrates_on_demand() {
             jobs,
             transferred: Vec::new(),
             failed: 0,
+            pinned: Vec::new(),
+            dehydrated: Vec::new(),
         };
 
         let report = sync
             .run_mount(&mut host, Duration::from_millis(200), Some(Duration::from_secs(SECONDS)))
             .unwrap();
-        (host.created, host.transferred, host.failed, report)
+        (host.created, host.transferred, host.failed, report, host.dehydrated)
     });
 
     let conn = connect(&addr, &a.identity, Some(b.identity.device_id())).unwrap();
@@ -295,7 +318,7 @@ fn loopback_placeholder_mode_hydrates_on_demand() {
     let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &a.root, a.identity.device_id());
     sync.run(Duration::from_secs(SECONDS)).unwrap();
 
-    let (created, transferred, failed, report) = handle.join().unwrap();
+    let (created, transferred, failed, report, dehydrated) = handle.join().unwrap();
 
     assert!(created.contains(&"small.txt".to_owned()), "占位符：{created:?}");
     assert!(created.contains(&"big.bin".to_owned()), "占位符：{created:?}");
@@ -315,6 +338,98 @@ fn loopback_placeholder_mode_hydrates_on_demand() {
     }
     assert_eq!(small, b"hello placeholder");
     assert_eq!(big_out, big);
+    assert!(dehydrated.is_empty(), "没设上限不该驱逐");
 
     let _ = fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------- 缓存上限 / 驱逐
+
+fn make_cache_host(
+    root: PathBuf,
+    jobs: VecDeque<FetchJob>,
+    pinned: Vec<String>,
+) -> FakeHost {
+    FakeHost {
+        root,
+        created: Vec::new(),
+        jobs,
+        transferred: Vec::new(),
+        failed: 0,
+        pinned,
+        dehydrated: Vec::new(),
+    }
+}
+
+/// 一个文件、缓存上限比它小：水合完就该被驱逐（脱水）。
+type Transferred = (String, i64, Vec<u8>);
+type CacheRound = (stc_folder::engine::SyncReport, Vec<Transferred>, Vec<String>);
+
+fn run_cache_round(tag: &str, pinned: Vec<String>) -> CacheRound {
+    let base = temp_base(&format!("cache-limit-{tag}"));
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    fs::write(a.root.join("only.txt"), b"cache me").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let b_id = b.identity.clone();
+    let b_dir = b.dir.clone();
+    let b_root = b.root.clone();
+    let a_id = a.identity.device_id();
+
+    let handle = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let conn = accept(tcp, &b_id, Some(a_id)).unwrap();
+        let store = IndexStore::open(&b_dir.join("index.db")).unwrap();
+        let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &b_root, b_id.device_id());
+        sync.enable_placeholder_mode();
+        sync.set_cache_limit(5); // 8 字节的文件放不下 → 得驱逐
+
+        let jobs = VecDeque::from([FetchJob {
+            name: "only.txt".to_owned(),
+            offset: 0,
+            length: 8,
+            file_size: 8,
+            transfer_key: 1,
+            connection_key: 7,
+        }]);
+        let mut host = make_cache_host(b_root.clone(), jobs, pinned);
+
+        let report = sync
+            .run_mount(&mut host, Duration::from_millis(200), Some(Duration::from_secs(SECONDS)))
+            .unwrap();
+        (report, host.transferred, host.dehydrated)
+    });
+
+    let conn = connect(&addr, &a.identity, Some(b.identity.device_id())).unwrap();
+    let store = IndexStore::open(&a.dir.join("index.db")).unwrap();
+    let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &a.root, a.identity.device_id());
+    sync.run(Duration::from_secs(SECONDS)).unwrap();
+
+    let (report, transferred, dehydrated) = handle.join().unwrap();
+    assert_eq!(transferred.len(), 1);
+    assert_eq!(transferred[0].2, b"cache me");
+
+    let _ = fs::remove_dir_all(&base);
+    (report, transferred, dehydrated)
+}
+
+#[test]
+fn loopback_cache_limit_evicts_after_hydration() {
+    let (report, _, dehydrated) = run_cache_round("evict", Vec::new());
+    assert_eq!(report.hydrations, 1);
+    assert_eq!(report.evicted, 1);
+    assert_eq!(dehydrated, vec!["only.txt".to_owned()]);
+    assert_eq!(report.placeholders, 1);
+}
+
+#[test]
+fn loopback_pinned_file_is_not_evicted() {
+    let (report, _, dehydrated) = run_cache_round("pinned", vec!["only.txt".to_owned()]);
+    assert_eq!(report.hydrations, 1);
+    assert_eq!(report.evicted, 0, "固定住的不该被驱逐");
+    assert!(dehydrated.is_empty());
 }

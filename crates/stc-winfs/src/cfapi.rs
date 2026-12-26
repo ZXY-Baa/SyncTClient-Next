@@ -16,7 +16,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use windows::core::{GUID, HRESULT, PCWSTR};
-use windows::Win32::Foundation::NTSTATUS;
+use windows::Win32::Foundation::{HANDLE, NTSTATUS};
 use windows::Win32::Storage::CloudFilters::*;
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO};
 
@@ -42,12 +42,18 @@ fn wide(text: &str) -> Vec<u16> {
 pub enum CallbackEvent {
     Fetch(FetchJob),
     Cancel { transfer_key: i64 },
+    /// Windows 要释放这个占位符了（已经 ACK 过）。
+    DehydrateRequested { name: String },
+    /// 已经脱水完成。
+    Dehydrated { name: String },
 }
 
 /// 回调里能拿到的共享状态（注册时当 CallbackContext 传进去）。
 pub struct CallbackState {
     sender: Mutex<Sender<CallbackEvent>>,
     cancelled: Mutex<HashSet<i64>>,
+    /// 同步根在卷内的相对路径（小写，`\\...`），用来把 NormalizedPath 折回相对名。
+    root_relative: String,
 }
 
 impl CallbackState {
@@ -117,6 +123,92 @@ unsafe extern "system" fn fetch_data_callback(
     }));
 }
 
+/// 把 PCWSTR 拷成 String（指针只在回调期间有效）。
+unsafe fn wide_ptr_to_string(pointer: PCWSTR) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    loop {
+        let unit = unsafe { *pointer.0.add(len) };
+        if unit == 0 {
+            break;
+        }
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(pointer.0, len) };
+    String::from_utf16_lossy(slice)
+}
+
+/// NormalizedPath（卷相对，比如 `\\Users\\...\\root\\a.txt`）→ 文件夹相对名（`a.txt`）。
+fn relative_from_normalized(state: &CallbackState, normalized: PCWSTR) -> String {
+    let text = unsafe { wide_ptr_to_string(normalized) };
+    let text = text.replace('/', "\\");
+    // 去掉盘符（`D:\...` → `\...`）；NormalizedPath 一般本来就是卷相对的。
+    let text = if text.len() >= 2 && text.as_bytes()[1] == b':' {
+        text[2..].to_owned()
+    } else {
+        text
+    };
+    let lower = text.to_lowercase();
+    if !lower.starts_with(&state.root_relative) {
+        return String::new();
+    }
+    let rest = &text[state.root_relative.len()..];
+    rest.trim_start_matches('\\').replace('\\', "/")
+}
+
+/// 用户（资源管理器「释放空间」）要求脱水：**必须马上确认**，否则 60 秒后失败。
+unsafe extern "system" fn dehydrate_callback(
+    info: *const CF_CALLBACK_INFO,
+    _params: *const CF_CALLBACK_PARAMETERS,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if info.is_null() {
+            return;
+        }
+        let info = unsafe { &*info };
+        unsafe { ack_dehydrate(info) };
+
+        let context = info.CallbackContext;
+        if context.is_null() {
+            return;
+        }
+        let state = unsafe { &*(context as *const CallbackState) };
+        let mut name = unsafe { file_identity_name(info) };
+        if name.is_empty() {
+            name = relative_from_normalized(state, info.NormalizedPath);
+        }
+        if let Ok(sender) = state.sender.lock() {
+            let _ = sender.send(CallbackEvent::DehydrateRequested { name });
+        }
+    }));
+}
+
+unsafe extern "system" fn dehydrate_completion_callback(
+    info: *const CF_CALLBACK_INFO,
+    _params: *const CF_CALLBACK_PARAMETERS,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if info.is_null() {
+            return;
+        }
+        let info = unsafe { &*info };
+        let context = info.CallbackContext;
+        if context.is_null() {
+            return;
+        }
+        let state = unsafe { &*(context as *const CallbackState) };
+        let mut name = unsafe { file_identity_name(info) };
+        if name.is_empty() {
+            name = relative_from_normalized(state, info.NormalizedPath);
+        }
+        if let Ok(sender) = state.sender.lock() {
+            let _ = sender.send(CallbackEvent::Dehydrated { name });
+        }
+    }));
+}
+
 unsafe extern "system" fn cancel_fetch_data_callback(
     info: *const CF_CALLBACK_INFO,
     _params: *const CF_CALLBACK_PARAMETERS,
@@ -137,7 +229,7 @@ unsafe extern "system" fn cancel_fetch_data_callback(
 
 /// 回调表：要活到连接断开为止，所以放静态。里面是函数指针，不是 Send/Sync 的
 /// 类型，只能手工断言（表本身是不可变的）。
-struct CallbackTable([CF_CALLBACK_REGISTRATION; 3]);
+struct CallbackTable([CF_CALLBACK_REGISTRATION; 5]);
 unsafe impl Sync for CallbackTable {}
 
 static CALLBACKS: CallbackTable = CallbackTable([
@@ -148,6 +240,14 @@ static CALLBACKS: CallbackTable = CallbackTable([
     CF_CALLBACK_REGISTRATION {
         Type: CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
         Callback: Some(cancel_fetch_data_callback),
+    },
+    CF_CALLBACK_REGISTRATION {
+        Type: CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
+        Callback: Some(dehydrate_callback),
+    },
+    CF_CALLBACK_REGISTRATION {
+        Type: CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE_COMPLETION,
+        Callback: Some(dehydrate_completion_callback),
     },
     CF_CALLBACK_REGISTRATION {
         Type: CF_CALLBACK_TYPE_NONE,
@@ -187,9 +287,14 @@ pub fn register_sync_root(root: &Path, version: &str, identity: &[u8]) -> Result
         PlaceholderManagement: CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
     };
 
-    // 上一回没收拾干净（崩溃、强杀）：先撤掉再注册。
+    // 已经注册过（上一次运行留下的，或者上一回崩了）：直接沿用。
+    // 千万别先 CfUnregisterSyncRoot —— 它会把根里的占位符文件删掉（实测），
+    // 然后我们的扫描会把它们当成本地删除通告给对端。
+    if is_registered(root) {
+        return Ok(());
+    }
+
     unsafe {
-        let _ = CfUnregisterSyncRoot(PCWSTR(root_w.as_ptr()));
         CfRegisterSyncRoot(
             PCWSTR(root_w.as_ptr()),
             &registration,
@@ -200,7 +305,27 @@ pub fn register_sync_root(root: &Path, version: &str, identity: &[u8]) -> Result
     }
 }
 
+/// 这个文件夹已经是一个注册过的同步根了吗？
+fn is_registered(root: &Path) -> bool {
+    let root_w = wide(&root.to_string_lossy());
+    let mut info = CF_SYNC_ROOT_BASIC_INFO { SyncRootFileId: 0 };
+    let mut returned = 0u32;
+    let result = unsafe {
+        CfGetSyncRootInfoByPath(
+            PCWSTR(root_w.as_ptr()),
+            CF_SYNC_ROOT_INFO_BASIC,
+            (&raw mut info).cast::<c_void>(),
+            size_of::<CF_SYNC_ROOT_BASIC_INFO>() as u32,
+            Some(&mut returned),
+        )
+    };
+    result.is_ok()
+}
+
 /// 撤掉同步根的注册。
+///
+/// 注意：CfUnregisterSyncRoot 会把根里的占位符文件一起删掉。正常运行退出
+/// 不要调它 —— 同步根要像 OneDrive 那样活过进程重启。
 pub fn unregister_sync_root(root: &Path) {
     let root_w = wide(&root.to_string_lossy());
     unsafe {
@@ -219,9 +344,20 @@ pub struct MountConnection {
 pub fn connect_sync_root(root: &Path) -> Result<MountConnection, String> {
     let root_w = wide(&root.to_string_lossy());
     let (sender, events) = channel();
+
+    // 卷相对路径（小写，没有盘符）——回调里的 NormalizedPath 就是这个形状。
+    let root_text = root.to_string_lossy().replace('/', "\\");
+    let root_text = if root_text.len() >= 2 && root_text.as_bytes()[1] == b':' {
+        root_text[2..].to_owned()
+    } else {
+        root_text
+    };
+    let root_relative = root_text.trim_end_matches('\\').to_lowercase();
+
     let state = Arc::new(CallbackState {
         sender: Mutex::new(sender),
         cancelled: Mutex::new(HashSet::new()),
+        root_relative,
     });
 
     let context = Arc::as_ptr(&state) as *const c_void;
@@ -429,4 +565,96 @@ pub fn report_progress(connection_key: i64, transfer_key: i64, total: i64, done:
             done,
         );
     }
+}
+
+// ------------------------------------------------------------ 脱水 / 固定
+
+/// 回 `ACK_DEHYDRATE`。用户一按「释放空间」，Windows 就等这个确认。
+unsafe fn ack_dehydrate(info: &CF_CALLBACK_INFO) {
+    let operation = CF_OPERATION_INFO {
+        StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+        Type: CF_OPERATION_TYPE_ACK_DEHYDRATE,
+        ConnectionKey: info.ConnectionKey,
+        TransferKey: info.TransferKey,
+        CorrelationVector: std::ptr::null(),
+        SyncStatus: std::ptr::null(),
+        RequestKey: 0,
+    };
+    let mut parameters = CF_OPERATION_PARAMETERS {
+        ParamSize: (size_of::<usize>() + size_of::<CF_OPERATION_PARAMETERS_0_5>()) as u32,
+        Anonymous: CF_OPERATION_PARAMETERS_0 {
+            AckDehydrate: CF_OPERATION_PARAMETERS_0_5 {
+                Flags: CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE,
+                CompletionStatus: NTSTATUS(0),
+                FileIdentity: std::ptr::null(),
+                FileIdentityLength: 0,
+            },
+        },
+    };
+    let result = unsafe { CfExecute(&operation, &mut parameters) };
+    if let Err(e) = result {
+        println!("[winfs] ACK_DEHYDRATE 失败：{e}");
+    }
+}
+
+/// 自己把一个已水合的文件脱水（缓存上限驱逐）。
+///
+/// 句柄要写权限；共享读写给别的读者留门（老代码踩过的坑）。
+pub fn dehydrate_placeholder(path: &Path) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("打开文件失败：{e}"))?;
+    let handle = HANDLE(file.as_raw_handle());
+
+    match unsafe { CfDehydratePlaceholder(handle, 0, -1, CF_DEHYDRATE_FLAG_NONE, None) } {
+        Ok(()) => {
+            // 「已释放」记上未固定 —— Explorer 才会把它显示成云朵。
+            let _ = unsafe {
+                CfSetPinState(handle, CF_PIN_STATE_UNPINNED, CF_SET_PIN_FLAG_NONE, None)
+            };
+            Ok(())
+        }
+        Err(e) => Err(format!("CfDehydratePlaceholder: {e}")),
+    }
+}
+
+const ATTR_OFFLINE: u32 = 0x1000;
+const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+const ATTR_PINNED: u32 = 0x0008_0000;
+
+/// 这个文件现在有完整内容吗？（占位符有 RecallOnDataAccess / Offline 属性）
+pub fn is_hydrated(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let attrs = meta.file_attributes();
+            attrs & ATTR_RECALL_ON_DATA_ACCESS == 0 && attrs & ATTR_OFFLINE == 0
+        }
+        Err(_) => false,
+    }
+}
+
+/// 用户把它设成「始终保留」了吗？（FILE_ATTRIBUTE_PINNED）
+pub fn is_pinned(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.file_attributes() & ATTR_PINNED != 0,
+        Err(_) => false,
+    }
+}
+
+/// 设置一个占位符的「固定」状态（资源管理器「始终保留在此设备上」等价）。
+pub fn set_pin_state(path: &Path, state: CF_PIN_STATE) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("打开文件失败：{e}"))?;
+    let handle = HANDLE(file.as_raw_handle());
+    unsafe { CfSetPinState(handle, state, CF_SET_PIN_FLAG_NONE, None) }
+        .map_err(|e| format!("CfSetPinState: {e}"))
 }

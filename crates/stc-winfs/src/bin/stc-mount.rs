@@ -41,6 +41,7 @@ fn windows_main() -> ExitCode {
     let mut label: Option<String> = None;
     let mut expected: Option<DeviceId> = None;
     let mut seconds: u64 = 0;
+    let mut cache_mb: f64 = 0.0;
 
     let mut i = 0;
     while i < args.len() {
@@ -87,6 +88,16 @@ fn windows_main() -> ExitCode {
                 }
                 i += 2;
             }
+            ("--cache-mb", Some(v)) => {
+                match v.parse::<f64>() {
+                    Ok(n) if n >= 0.0 => cache_mb = n,
+                    _ => {
+                        eprintln!("--cache-mb 不是数字");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
             _ => {
                 eprintln!("听不懂的参数：{key}");
                 return ExitCode::from(2);
@@ -96,7 +107,7 @@ fn windows_main() -> ExitCode {
 
     let (Some(addr), Some(dir), Some(folder), Some(path)) = (addr, dir, folder, path) else {
         eprintln!(
-            "用法：stc-mount --addr <地址> --dir <身份/状态目录> --folder <文件夹ID> --path <本地目录> [--label <标签>] [--expect <DeviceId>] [--seconds <N>]"
+            "用法：stc-mount --addr <地址> --dir <身份/状态目录> --folder <文件夹ID> --path <本地目录> [--label <标签>] [--expect <DeviceId>] [--seconds <N>] [--cache-mb <N>]"
         );
         return ExitCode::from(2);
     };
@@ -162,6 +173,10 @@ fn windows_main() -> ExitCode {
     let mut host = CfHost::new(root.clone(), mount.key, mount.state.clone(), mount.events);
     let mut sync = FolderSync::new(conn, store, &folder, &label, &root, identity.device_id());
     sync.enable_placeholder_mode();
+    if cache_mb > 0.0 {
+        sync.set_cache_limit((cache_mb * 1024.0 * 1024.0) as i64);
+        println!("缓存上限：{cache_mb} MB");
+    }
 
     let duration = if seconds == 0 {
         None
@@ -171,17 +186,20 @@ fn windows_main() -> ExitCode {
 
     let result = sync.run_mount(&mut host, Duration::from_millis(200), duration);
 
-    // 收尾：断开连接，撤掉同步根。
+    // 收尾：只断开连接，**不撤销注册**——
+    // CfUnregisterSyncRoot 会把根里的占位符文件一起删掉（实测）。同步根跟
+    // OneDrive 一样应该活过进程重启：下次启动再连上就行。
     cfapi::disconnect_sync_root(mount.key);
-    cfapi::unregister_sync_root(&root);
-    println!("同步根已断开");
+    println!("同步根已断开（注册保留）");
 
     match result {
         Ok(report) => {
             println!(
-                "结束：占位符 {} 个，水合 {} 次，下载 {} 个文件，应答 {} 次块请求，发出 {} 次 IndexUpdate",
+                "结束：占位符 {} 个，水合 {} 次，驱逐 {} 个（缓存剩 {} B），下载 {} 个文件，应答 {} 次块请求，发出 {} 次 IndexUpdate",
                 report.placeholders,
                 report.hydrations,
+                report.evicted,
+                sync.hydrated_bytes(),
                 report.downloaded,
                 report.served,
                 report.updates_sent

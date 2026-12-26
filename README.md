@@ -32,11 +32,14 @@ cargo run -p stc-folder --bin stc-sync -- --addr 127.0.0.1:22000 --dir <身份�
 
 ```powershell
 cargo run -p stc-winfs --bin stc-mount -- --addr 127.0.0.1:22000 --dir <身份目录> `
-  --folder <文件夹ID> --path <本地目录> --seconds 60
+  --folder <文件夹ID> --path <本地目录> --seconds 60 [--cache-mb 100]
 ```
 
 挂上之后窗口里的文件是占位符（`Offline` / `RecallOnDataAccess` 属性）；第一次读它才向对端
 `Request` 块，校验后 `CfExecute(TRANSFER_DATA)` 交给 Windows。
+
+`--cache-mb N` 设缓存上限：超了就从最久没水合的开始脱水（先过驱逐证明）。`stc-pin <路径> pin|unpin|status`
+用来设/查「始终保留」——固定住的文件不会被驱逐。同步根的注册跨重启保留，退出只断开连接。
 
 ## 许可证
 

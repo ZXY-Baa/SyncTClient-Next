@@ -9,12 +9,15 @@ use stc_protocol::messages::FileInfo;
 
 use crate::cfapi::{self, CallbackEvent, CallbackState};
 
-/// CFAPI 宿主：引擎通过它建占位符、取水合请求、把数据交回 Windows。
+/// CFAPI 宿主：引擎通过它建占位符、取水合请求、把数据交回 Windows，
+/// 以及缓存驱逐时的脱水和固定状态查询。
 pub struct CfHost {
     pub root: PathBuf,
     pub connection_key: i64,
     pub state: Arc<CallbackState>,
     pub events: Receiver<CallbackEvent>,
+    /// 平台/用户自己脱水完的文件名，等引擎来取。
+    dehydrated: Vec<String>,
 }
 
 impl CfHost {
@@ -30,7 +33,13 @@ impl CfHost {
             connection_key,
             state,
             events,
+            dehydrated: Vec::new(),
         }
+    }
+
+    fn path_of(&self, name: &str) -> PathBuf {
+        let relative: PathBuf = name.split('/').collect();
+        self.root.join(relative)
     }
 }
 
@@ -46,6 +55,16 @@ impl PlaceholderHost for CfHost {
                 Ok(CallbackEvent::Cancel { transfer_key }) => {
                     let _ = transfer_key;
                     // CallbackState 里已经记下了（callback 直接写的），这里不用再做。
+                }
+                Ok(CallbackEvent::DehydrateRequested { name }) => {
+                    if !name.is_empty() {
+                        println!("[释放] Windows 要释放 {name}");
+                    }
+                }
+                Ok(CallbackEvent::Dehydrated { name }) => {
+                    if !name.is_empty() {
+                        self.dehydrated.push(name);
+                    }
                 }
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => return None,
@@ -69,5 +88,21 @@ impl PlaceholderHost for CfHost {
 
     fn is_cancelled(&self, job: &FetchJob) -> bool {
         self.state.is_cancelled(job.transfer_key) || job.transfer_key == 0
+    }
+
+    fn is_hydrated(&self, name: &str) -> bool {
+        cfapi::is_hydrated(&self.path_of(name))
+    }
+
+    fn is_pinned(&self, name: &str) -> bool {
+        cfapi::is_pinned(&self.path_of(name))
+    }
+
+    fn dehydrate(&mut self, name: &str) -> Result<(), String> {
+        cfapi::dehydrate_placeholder(&self.path_of(name))
+    }
+
+    fn take_dehydrated(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.dehydrated)
     }
 }

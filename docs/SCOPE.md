@@ -37,5 +37,12 @@
   - 对端又更新了一个已有占位符（或已水合）的文件：`create_placeholder` 见到已存在的文件会跳过，不会换版本
   - 占位符模式下的冲突（本地内容是占位符时）没处理
   - 没有做 `CfReportProviderProgress` 的定时心跳（只在每块之后报一次）
-- [ ] 5. 固定 / 释放 / 驱逐证明 / 缓存上限 / 崩溃恢复
+- [x] 5. 固定 / 释放 / 驱逐证明 / 缓存上限 / 崩溃恢复
+  - 驱逐证明：版本向量相等、大小 / `blocks_hash` / 块列表一致，且磁盘上的大小、mtime 没变过
+  - 缓存上限 `--cache-mb`：超了从最久没水合的开始 `CfDehydratePlaceholder` 脱水；文件在用就过 2 秒再试
+  - 固定：`FILE_ATTRIBUTE_PINNED` 的文件不驱逐（`stc-pin` 可设/查 pin 状态）
+  - 用户的「释放空间」：`NOTIFY_DEHYDRATE` → 立刻 `ACK_DEHYDRATE`；`DEHYDRATE_COMPLETION` → 记账
+  - 启动对账：按实际属性重建缓存账本、清 `.stc-tmp` 残留；同步根注册跨重启保留
+    （`CfUnregisterSyncRoot` 会连占位符一起删掉 —— 退出时绝不能调）
+  - 还没端到端验证：用户右键「释放空间」触发的 ACK 路径（Win11 的新菜单用 Shell Verbs 拿不到）
 - [ ] 6. 之后：托盘 UI、发现 / 中继 / QUIC、其他平台

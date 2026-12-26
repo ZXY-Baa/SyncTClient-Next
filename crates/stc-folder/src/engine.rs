@@ -3,7 +3,7 @@
 //! 第一版很直白：单线程，一块一块地要；收到对端的索引就记下来，
 //! 缺的文件排进队列，处理完当前帧后依次拉。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -54,6 +54,28 @@ pub trait PlaceholderHost {
     fn progress(&mut self, job: &FetchJob, total: i64, done: i64);
     /// 这条水合请求被 Windows 取消了吗？
     fn is_cancelled(&self, job: &FetchJob) -> bool;
+
+    // ---- 里程碑 5：缓存 / 固定 / 释放 ----
+
+    /// 这个文件现在是不是有完整内容（不是占位符）？
+    fn is_hydrated(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// 用户把这个文件设成「始终保留」了吗？
+    fn is_pinned(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// 把一个已水合的文件脱水（缓存上限驱逐用）。
+    fn dehydrate(&mut self, _name: &str) -> Result<(), String> {
+        Err("这个宿主不支持脱水".to_owned())
+    }
+
+    /// 平台/用户自己脱水完的文件名（DEHYDRATE_COMPLETION 回调攒下来的）。
+    fn take_dehydrated(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// 一次运行的结果，给人看的。
@@ -64,6 +86,7 @@ pub struct SyncReport {
     pub updates_sent: usize,
     pub placeholders: usize,
     pub hydrations: usize,
+    pub evicted: usize,
 }
 
 /// 一个文件夹的同步状态。
@@ -82,6 +105,12 @@ pub struct FolderSync {
     closing: bool,
     placeholder: bool,
     placeholder_queue: VecDeque<FileInfo>,
+    /// 缓存上限（字节）；0 = 不限。
+    cache_limit: i64,
+    /// 已水合的缓存账本：name → (水合时间 unix 秒, 字节数)。
+    hydrated: HashMap<String, (i64, i64)>,
+    /// 驱逐失败/暂不能驱逐的文件，到这个时刻之前不再试。
+    evict_retry: HashMap<String, Instant>,
 }
 
 impl FolderSync {
@@ -111,7 +140,21 @@ impl FolderSync {
             closing: false,
             placeholder: false,
             placeholder_queue: VecDeque::new(),
+            cache_limit: 0,
+            hydrated: HashMap::new(),
+            evict_retry: HashMap::new(),
         }
+    }
+
+    /// 设置缓存上限（字节）；0 表示不限。
+    pub fn set_cache_limit(&mut self, bytes: i64) {
+        self.cache_limit = bytes;
+    }
+
+    /// 现在缓存里有多少已水合的字节。
+    #[must_use]
+    pub fn hydrated_bytes(&self) -> i64 {
+        self.hydrated.values().map(|(_, bytes)| *bytes).sum()
     }
 
     /// 打开占位符模式（Windows Cloud Files）：对端的更新不拉正文，只建占位符，
@@ -257,12 +300,15 @@ impl FolderSync {
         duration: Option<Duration>,
     ) -> Result<SyncReport, FolderError> {
         self.begin(poll_timeout)?;
+        self.reconcile_startup(host);
         let started = Instant::now();
 
         loop {
             while let Some(job) = host.next_fetch() {
                 self.serve_fetch(&job, host)?;
             }
+            self.apply_dehydrated(host)?;
+            self.evict_if_needed(host)?;
 
             match self.conn.read_frame() {
                 Ok(frame) => {
@@ -279,6 +325,8 @@ impl FolderSync {
                     ) =>
                 {
                     self.tick()?;
+                    self.apply_dehydrated(host)?;
+                    self.evict_if_needed(host)?;
                     if let Some(limit) = duration {
                         if started.elapsed() >= limit {
                             break;
@@ -412,8 +460,167 @@ impl FolderSync {
         }
 
         println!("[水合] {} 完成（{done}/{total} B）", job.name);
+        if done >= total {
+            self.hydrated
+                .insert(job.name.clone(), (now_millis(), file_size));
+        }
         Ok(())
     }
+
+    // ------------------------------------------------------------ 缓存 / 释放
+
+    /// 启动对账：清掉上次崩溃留下的临时文件，按磁盘上的实际属性重建缓存账本。
+    fn reconcile_startup(&mut self, host: &dyn PlaceholderHost) {
+        self.cleanup_temp_files();
+        let mut hydrated: HashMap<String, (i64, i64)> = HashMap::new();
+        match self.store.all_local() {
+            Ok(entries) => {
+                for file in entries {
+                    if file.deleted || file.r#type == FileInfoType::Directory as i32 {
+                        continue;
+                    }
+                    if host.is_hydrated(&file.name) {
+                        hydrated.insert(file.name.clone(), (now_millis(), file.size.max(0)));
+                    }
+                }
+            }
+            Err(e) => println!("[对账] 读本地索引失败：{e}"),
+        }
+        if !hydrated.is_empty() {
+            println!("[对账] 启动时已有 {} 个水合文件", hydrated.len());
+        }
+        self.hydrated = hydrated;
+    }
+
+    /// 清掉上次崩溃留下的 `.stc-tmp` 临时文件。
+    fn cleanup_temp_files(&self) {
+        fn walk(dir: &Path) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    walk(&path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("stc-tmp") {
+                    let _ = std::fs::remove_file(&path);
+                    println!("[对账] 删掉上次留下的临时文件 {}", path.display());
+                }
+            }
+        }
+        walk(&self.root);
+    }
+
+    /// 平台（资源管理器「释放空间」）或用户把文件脱水了：从缓存账本里划掉。
+    fn apply_dehydrated(&mut self, host: &mut dyn PlaceholderHost) -> Result<(), FolderError> {
+        for name in host.take_dehydrated() {
+            self.hydrated.remove(&name);
+            println!("[释放] {name} 已脱水");
+        }
+        Ok(())
+    }
+
+    /// 缓存超过上限时，从最久没水合的开始，把「证明可以安全放掉」的文件脱水。
+    fn evict_if_needed(&mut self, host: &mut dyn PlaceholderHost) -> Result<(), FolderError> {
+        if self.cache_limit <= 0 {
+            return Ok(());
+        }
+        let mut used = self.hydrated_bytes();
+        if used <= self.cache_limit {
+            return Ok(());
+        }
+
+        let mut candidates: Vec<(String, i64)> = self
+            .hydrated
+            .iter()
+            .map(|(name, (at, _))| (name.clone(), *at))
+            .collect();
+        candidates.sort_by_key(|(_, at)| *at);
+
+        let now = Instant::now();
+        for (name, _) in candidates {
+            if used <= self.cache_limit {
+                break;
+            }
+            if self.evict_retry.get(&name).is_some_and(|until| *until > now) {
+                continue;
+            }
+            if host.is_pinned(&name) {
+                self.evict_retry
+                    .insert(name.clone(), now + Duration::from_secs(10));
+                println!("[缓存] {name} 已固定（始终保留），跳过驱逐");
+                continue;
+            }
+            if !self.eviction_proof(&name)? {
+                self.evict_retry
+                    .insert(name.clone(), now + Duration::from_secs(10));
+                println!("[缓存] {name} 证明不过，不能放");
+                continue;
+            }
+            match host.dehydrate(&name) {
+                Ok(()) => {
+                    if let Some((_, bytes)) = self.hydrated.remove(&name) {
+                        used -= bytes;
+                    }
+                    self.evict_retry.remove(&name);
+                    self.report.evicted += 1;
+                    println!("[缓存] 驱逐 {name}（缓存 {used} 字节 / 上限 {}）", self.cache_limit);
+                }
+                Err(e) => {
+                    self.evict_retry
+                        .insert(name.clone(), now + Duration::from_secs(2));
+                    println!("[缓存] 驱逐 {name} 失败：{e}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 驱逐证明：对端和我们持有完全相同的块哈希，而且磁盘上的大小/修改时间没变过。
+    fn eviction_proof(&self, name: &str) -> Result<bool, FolderError> {
+        let Some(local) = self.store.local(name)? else {
+            return Ok(false);
+        };
+        if local.deleted || local.invalid {
+            return Ok(false);
+        }
+        let Some(peer) = self.store.peer(name)? else {
+            return Ok(false);
+        };
+        if peer.deleted || peer.invalid {
+            return Ok(false);
+        }
+        if version_of(&local).compare(&version_of(&peer)) != VersionOrder::Equal {
+            return Ok(false);
+        }
+        if local.size != peer.size || local.blocks_hash != peer.blocks_hash {
+            return Ok(false);
+        }
+        if local.modified_s != peer.modified_s || local.modified_ns != peer.modified_ns {
+            return Ok(false);
+        }
+        if local.blocks.len() != peer.blocks.len() {
+            return Ok(false);
+        }
+        for (a, b) in local.blocks.iter().zip(peer.blocks.iter()) {
+            if a.hash != b.hash || a.offset != b.offset || a.size != b.size {
+                return Ok(false);
+            }
+        }
+
+        // 磁盘上还是我们以为的那一份：大小和 mtime 没变过。
+        let path = self.local_path(name)?;
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return Ok(false);
+        };
+        let (modified_s, modified_ns) = scan::split_time(
+            meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        );
+        Ok(meta.len() as i64 == local.size
+            && modified_s == local.modified_s
+            && modified_ns == local.modified_ns)
+    }
+
     fn handle(&mut self, frame: &Frame) -> Result<(), FolderError> {
         match frame.message_type {
             MessageType::Index => {
@@ -956,4 +1163,11 @@ fn version_of(file: &FileInfo) -> VersionVector {
         .as_ref()
         .map(VersionVector::from_proto)
         .unwrap_or_default()
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
