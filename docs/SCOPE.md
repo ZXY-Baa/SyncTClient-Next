@@ -23,9 +23,10 @@
 
 ## 里程碑
 
-1. `stc-protocol`：DeviceId、版本向量、块列表（纯逻辑 + 测试）
-2. `identity` + TLS，和官方 Syncthing 握手、Hello、ClusterConfig
-3. `index` + `folder`：扫描、通告、拉取、原子写——双向普通同步
-4. Windows Cloud Files 适配器：占位符 + 按需取回（FETCH_DATA）
-5. 固定 / 释放 / 驱逐证明 / 缓存上限 / 崩溃恢复
-6. 之后：托盘 UI、发现 / 中继 / QUIC、其他平台
+- [x] 1. `stc-protocol`：DeviceId、版本向量、块列表、消息与线格式（纯逻辑 + 测试）
+- [x] 2. `stc-identity` + `stc-transport`：TLS 1.3（ALPN `bep/1.0`）、Hello、
+  ClusterConfig —— 对官方 Syncthing v2.2.0 实测通过
+- [ ] 3. `index` + `folder`：扫描、通告、拉取、原子写——双向普通同步
+- [ ] 4. Windows Cloud Files 适配器：占位符 + 按需取回（FETCH_DATA）
+- [ ] 5. 固定 / 释放 / 驱逐证明 / 缓存上限 / 崩溃恢复
+- [ ] 6. 之后：托盘 UI、发现 / 中继 / QUIC、其他平台
