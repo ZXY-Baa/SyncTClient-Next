@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/stc-protocol"]
+members = ["crates/stc-protocol", "crates/stc-identity", "crates/stc-transport"]
 
 [workspace.package]
 version = "0.1.0"

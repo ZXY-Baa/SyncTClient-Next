@@ -1,0 +1,17 @@
+[package]
+name = "stc-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SyncTClient Next - TCP/TLS connection and BEP handshake (Hello, ClusterConfig)"
+publish = false
+
+[dependencies]
+prost = "0.13"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "logging"] }
+stc-identity = { version = "0.1.0", path = "../stc-identity" }
+stc-protocol = { version = "0.1.0", path = "../stc-protocol" }
+
+[lints]
+workspace = true

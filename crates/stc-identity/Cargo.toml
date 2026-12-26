@@ -1,0 +1,16 @@
+[package]
+name = "stc-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SyncTClient Next - device certificate and BEP TLS configuration"
+publish = false
+
+[dependencies]
+rcgen = "0.14.7"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "logging"] }
+stc-protocol = { version = "0.1.0", path = "../stc-protocol" }
+
+[lints]
+workspace = true

@@ -4,7 +4,9 @@
 
 pub mod block_list;
 pub mod device_id;
+pub mod messages;
 pub mod version_vector;
+pub mod wire;
 
 pub use block_list::{Block, BlockList, block_size_for, hash_blocks};
 pub use device_id::{DeviceId, ParseDeviceIdError};
