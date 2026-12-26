@@ -1,0 +1,30 @@
+[package]
+name = "stc-winfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SyncTClient Next - Windows Cloud Files (CFAPI) adapter"
+publish = false
+
+[dependencies]
+prost = "0.13"
+sha2 = "0.10"
+stc-folder = { version = "0.1.0", path = "../stc-folder" }
+stc-identity = { version = "0.1.0", path = "../stc-identity" }
+stc-protocol = { version = "0.1.0", path = "../stc-protocol" }
+stc-transport = { version = "0.1.0", path = "../stc-transport" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_CloudFilters",
+    "Win32_Storage_FileSystem",
+    "Win32_System_CorrelationVector",
+    "Win32_System_IO",
+] }
+
+# 这个 crate 是平台适配器：CFAPI 全是 unsafe 的 FFI。
+# 核心 crate（协议 / 存储 / 引擎）仍然是 unsafe_code = "forbid"。
+[lints.rust]
+unsafe_code = "allow"

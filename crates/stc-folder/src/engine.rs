@@ -25,12 +25,45 @@ use crate::FolderError;
 use crate::scan;
 use crate::store::IndexStore;
 
+/// 一条水合请求：CFAPI 的 FETCH_DATA 回调翻译过来的。
+#[derive(Debug, Clone)]
+pub struct FetchJob {
+    /// 相对路径（建占位符时写进 FileIdentity 的那个名字）
+    pub name: String,
+    /// Windows 要的区间（未对齐）
+    pub offset: i64,
+    pub length: i64,
+    /// 文件总大小
+    pub file_size: i64,
+    /// CFAPI 的 TransferKey / ConnectionKey，原样交回去
+    pub transfer_key: i64,
+    pub connection_key: i64,
+}
+
+/// 占位符宿主：CFAPI 适配器实现它，引擎只认这个接口。
+pub trait PlaceholderHost {
+    /// 对端有更新的版本，内容还没到本地：建/更新占位符。
+    fn create_placeholder(&mut self, file: &FileInfo) -> Result<(), String>;
+    /// 取一条待办的水合请求；没有就 None。
+    fn next_fetch(&mut self) -> Option<FetchJob>;
+    /// 交一块数据给 Windows。
+    fn transfer(&mut self, job: &FetchJob, offset: i64, data: &[u8]);
+    /// 告诉 Windows 这次请求失败了。
+    fn fail(&mut self, job: &FetchJob, offset: i64, length: i64);
+    /// 报告进度（总长 / 已完成）。
+    fn progress(&mut self, job: &FetchJob, total: i64, done: i64);
+    /// 这条水合请求被 Windows 取消了吗？
+    fn is_cancelled(&self, job: &FetchJob) -> bool;
+}
+
 /// 一次运行的结果，给人看的。
 #[derive(Debug, Default, Clone)]
 pub struct SyncReport {
     pub downloaded: usize,
     pub served: usize,
     pub updates_sent: usize,
+    pub placeholders: usize,
+    pub hydrations: usize,
 }
 
 /// 一个文件夹的同步状态。
@@ -47,6 +80,8 @@ pub struct FolderSync {
     queue: VecDeque<FileInfo>,
     report: SyncReport,
     closing: bool,
+    placeholder: bool,
+    placeholder_queue: VecDeque<FileInfo>,
 }
 
 impl FolderSync {
@@ -74,13 +109,30 @@ impl FolderSync {
             queue: VecDeque::new(),
             report: SyncReport::default(),
             closing: false,
+            placeholder: false,
+            placeholder_queue: VecDeque::new(),
         }
     }
 
-    /// 握手之后的整段流程。
-    pub fn run(&mut self, duration: Duration) -> Result<SyncReport, FolderError> {
+    /// 打开占位符模式（Windows Cloud Files）：对端的更新不拉正文，只建占位符，
+    /// 被读的时候再由 `run_mount` 里的水合请求按块取。
+    pub fn enable_placeholder_mode(&mut self) {
+        self.placeholder = true;
+    }
+
+    /// 要下载的条目：普通模式进下载队列；占位符模式进占位符队列。
+    fn enqueue(&mut self, file: FileInfo) {
+        if self.placeholder {
+            self.placeholder_queue.push_back(file);
+        } else {
+            self.queue.push_back(file);
+        }
+    }
+
+    /// 握手之后、进入循环之前：读超时、扫本地、ClusterConfig、首包 Index。
+    fn begin(&mut self, timeout: Duration) -> Result<(), FolderError> {
         // 读超时调短：超时不是错误，是看一眼本地有没有变化的时机。
-        let _ = self.conn.set_read_timeout(Duration::from_millis(1000));
+        let _ = self.conn.set_read_timeout(timeout);
 
         // 1. 扫一遍本地（新建的条目拿序号）
         let initial = scan::scan(&self.root, &self.store, self.own)?;
@@ -138,6 +190,12 @@ impl FolderSync {
         self.conn
             .write_frame(MessageType::Index, &index.encode_to_vec())?;
         self.last_sent = last;
+        Ok(())
+    }
+
+    /// 握手之后的整段流程。
+    pub fn run(&mut self, duration: Duration) -> Result<SyncReport, FolderError> {
+        self.begin(Duration::from_millis(1000))?;
 
         // 5. 事件循环
         let started = Instant::now();
@@ -187,6 +245,175 @@ impl FolderSync {
         Ok(self.report.clone())
     }
 
+    /// 占位符模式的主循环（Windows Cloud Files）。
+    ///
+    /// 前面跟 `run` 一样：扫本地 → ClusterConfig → Index。区别是：对端有更新
+    /// 时不下载正文，交给 host 建占位符；host 转来的 FETCH_DATA 水合请求在
+    /// 这里处理——按块向对端要，校验完直接交给 Windows。
+    pub fn run_mount(
+        &mut self,
+        host: &mut dyn PlaceholderHost,
+        poll_timeout: Duration,
+        duration: Option<Duration>,
+    ) -> Result<SyncReport, FolderError> {
+        self.begin(poll_timeout)?;
+        let started = Instant::now();
+
+        loop {
+            while let Some(job) = host.next_fetch() {
+                self.serve_fetch(&job, host)?;
+            }
+
+            match self.conn.read_frame() {
+                Ok(frame) => {
+                    self.handle(&frame)?;
+                    if self.closing {
+                        break;
+                    }
+                    self.drain_placeholders(host)?;
+                }
+                Err(TransportError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    self.tick()?;
+                    if let Some(limit) = duration {
+                        if started.elapsed() >= limit {
+                            break;
+                        }
+                    }
+                }
+                Err(TransportError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    println!("[结束] 对端断开了连接");
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        let _ = self.conn.write_frame(
+            MessageType::Close,
+            &Close {
+                reason: "stc-mount done".to_owned(),
+            }
+            .encode_to_vec(),
+        );
+        Ok(self.report.clone())
+    }
+
+    /// 把对端索引里「要但还没有」的条目交给 host 建占位符，建完记进本地索引
+    /// （序号 0：不是我们通告的，只是记着「这里已经有一个占位符了」）。
+    fn drain_placeholders(&mut self, host: &mut dyn PlaceholderHost) -> Result<(), FolderError> {
+        while let Some(file) = self.placeholder_queue.pop_front() {
+            if matches!(self.decide(&file)?, Decision::Nothing) {
+                continue;
+            }
+            match host.create_placeholder(&file) {
+                Ok(()) => {
+                    let path = self.local_path(&file.name)?;
+                    let meta = std::fs::metadata(&path)?;
+                    let (modified_s, modified_ns) =
+                        scan::split_time(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+                    let mut local = file.clone();
+                    local.sequence = 0;
+                    local.modified_s = modified_s;
+                    local.modified_ns = modified_ns;
+                    self.store.put_local(&local)?;
+                    self.report.placeholders += 1;
+                    println!("[占位符] {}", file.name);
+                }
+                Err(e) => println!("[占位符失败] {}：{e}", file.name),
+            }
+        }
+        Ok(())
+    }
+
+    /// 处理一条水合请求：把覆盖要的区间的块向对端要回来，逐块校验后交给 host。
+    fn serve_fetch(
+        &mut self,
+        job: &FetchJob,
+        host: &mut dyn PlaceholderHost,
+    ) -> Result<(), FolderError> {
+        const SECTOR: i64 = 4096;
+
+        let Some(peer_file) = self.store.peer(&job.name)? else {
+            println!("[水合] {}：对端索引里没有这个文件", job.name);
+            host.fail(job, job.offset & !(SECTOR - 1), job.length.max(1));
+            return Ok(());
+        };
+
+        let file_size = peer_file.size.max(0);
+        let start = job.offset & !(SECTOR - 1);
+        let requested_end = (job.offset + job.length).min(file_size);
+        let end = ((requested_end + SECTOR - 1) & !(SECTOR - 1)).min(file_size);
+        if end <= start {
+            return Ok(());
+        }
+
+        self.report.hydrations += 1;
+        println!("[水合] {} [{start}..{end})", job.name);
+        let total = end - start;
+        let mut done: i64 = 0;
+
+        for (position, block) in peer_file.blocks.iter().enumerate() {
+            let block_end = block.offset + i64::from(block.size);
+            if block_end <= start || block.offset >= end {
+                continue;
+            }
+            if host.is_cancelled(job) {
+                println!("[水合] {}：取消了", job.name);
+                return Ok(());
+            }
+
+            let id = self.next_request_id;
+            self.next_request_id = self.next_request_id.wrapping_add(1);
+            let request = Request {
+                id,
+                folder: self.folder_id.clone(),
+                name: job.name.clone(),
+                offset: block.offset,
+                size: block.size,
+                hash: block.hash.clone(),
+                from_temporary: false,
+                block_no: i32::try_from(position).unwrap_or(0),
+            };
+            self.conn
+                .write_frame(MessageType::Request, &request.encode_to_vec())?;
+
+            let data = match self.wait_response(id) {
+                Ok(data) => data,
+                Err(e) => {
+                    println!("[水合] {}：取块失败 {e}", job.name);
+                    host.fail(job, start, total);
+                    return Ok(());
+                }
+            };
+
+            let digest: [u8; 32] = Sha256::digest(&data).into();
+            if data.len() != block.size as usize || digest.as_slice() != block.hash.as_slice() {
+                println!("[水合] {}：块 {position} 校验不过", job.name);
+                host.fail(job, start, total);
+                return Ok(());
+            }
+
+            host.transfer(job, block.offset, &data);
+            done = (done + data.len() as i64).min(total);
+            host.progress(job, total, done);
+        }
+
+        println!("[水合] {} 完成（{done}/{total} B）", job.name);
+        Ok(())
+    }
     fn handle(&mut self, frame: &Frame) -> Result<(), FolderError> {
         match frame.message_type {
             MessageType::Index => {
@@ -244,7 +471,7 @@ impl FolderSync {
             }
             match self.decide(file)? {
                 Decision::Nothing => {}
-                Decision::Download => self.queue.push_back(file.clone()),
+                Decision::Download => self.enqueue(file.clone()),
                 Decision::Conflict => self.resolve_conflict(file)?,
             }
         }
@@ -257,7 +484,7 @@ impl FolderSync {
     /// 冲突副本，接受赢的版本。
     fn resolve_conflict(&mut self, file: &FileInfo) -> Result<(), FolderError> {
         let Some(local) = self.store.local(&file.name)? else {
-            self.queue.push_back(file.clone());
+            self.enqueue(file.clone());
             return Ok(());
         };
 
@@ -281,7 +508,7 @@ impl FolderSync {
             let mut incoming = file.clone();
             incoming.version = Some(merge_versions(local.version.as_ref(), file.version.as_ref()));
             println!("[冲突] {}：采用对端的版本", file.name);
-            self.queue.push_back(incoming);
+            self.enqueue(incoming);
         }
         Ok(())
     }

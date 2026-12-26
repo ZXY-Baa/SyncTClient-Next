@@ -1,0 +1,11 @@
+//! Windows Cloud Files（CFAPI）适配器。
+//!
+//! 这条代码只在 Windows 上编译；其它平台上的 `stc-winfs` 是个空壳。
+
+#[cfg(windows)]
+pub mod cfapi;
+#[cfg(windows)]
+pub mod host;
+
+#[cfg(windows)]
+pub use host::CfHost;

@@ -29,6 +29,13 @@
 - [x] 3. `index` + `folder`：双向普通同步 —— SQLite 索引（WAL）、扫描、通告、拉取、原子写、删除、目录条目；
   并发版本按 Syncthing 规则（修改时间新者胜、合并版本向量）出冲突副本；修改胜过删除；
   loopback 集成测试 + 对官方 Syncthing v2.2.0 实测通过
-- [ ] 4. Windows Cloud Files 适配器：占位符 + 按需取回（FETCH_DATA）
+- [x] 4. `stc-winfs`：Windows Cloud Files 适配器 —— 注册/连接同步根、`CfCreatePlaceholders`（MARK_IN_SYNC）、
+  `FETCH_DATA` → 按块 `Request` → 校验 → `CfExecute(TRANSFER_DATA)`；loopback 占位符测试 + 对官方
+  Syncthing v2.2.0 实测（占位符 → 读 → 水合，300 KB / 3 块）
+
+  里程碑 4 留下的口子：
+  - 对端又更新了一个已有占位符（或已水合）的文件：`create_placeholder` 见到已存在的文件会跳过，不会换版本
+  - 占位符模式下的冲突（本地内容是占位符时）没处理
+  - 没有做 `CfReportProviderProgress` 的定时心跳（只在每块之后报一次）
 - [ ] 5. 固定 / 释放 / 驱逐证明 / 缓存上限 / 崩溃恢复
 - [ ] 6. 之后：托盘 UI、发现 / 中继 / QUIC、其他平台

@@ -15,7 +15,7 @@ use rustls::{ClientConnection, ServerConnection, StreamOwned};
 use stc_identity::{DeviceIdentity, IdentityError};
 use stc_protocol::DeviceId;
 use stc_protocol::messages::{ClusterConfig, Hello, MessageType};
-use stc_protocol::wire::{Frame, read_frame, read_hello, write_frame, write_hello};
+use stc_protocol::wire::{Frame, FrameDecoder, read_hello, write_frame, write_hello};
 
 /// 握手阶段每条消息最多等多久。
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -98,6 +98,7 @@ impl ReadWrite for StreamOwned<ServerConnection, TcpStream> {
 /// 因为要把对端的 ClusterConfig 读进来以后才能构造自己的。
 pub struct Connection {
     stream: Box<dyn ReadWrite>,
+    decoder: FrameDecoder,
     device_id: DeviceId,
     hello: Hello,
     alpn: Option<Vec<u8>>,
@@ -133,8 +134,28 @@ impl Connection {
 
     /// 读对端的 ClusterConfig（中途的 Ping 跳过）。
     pub fn read_cluster_config(&mut self) -> Result<ClusterConfig, TransportError> {
-        for _ in 0..16 {
-            let frame = self.read_frame()?;
+        // 读超时是正常的：同步循环会把超时当作「看一眼本地」的时机，
+        // 所以这里遇到超时就接着等（总次数有个上限，别无限等）。
+        let mut timeouts = 0u32;
+        loop {
+            let frame = match self.read_frame() {
+                Ok(frame) => frame,
+                Err(TransportError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    timeouts += 1;
+                    if timeouts > 600 {
+                        return Err(TransportError::Decode(
+                            "等 ClusterConfig 超时".to_owned(),
+                        ));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             match frame.message_type {
                 MessageType::ClusterConfig => {
                     return ClusterConfig::decode(frame.payload.as_slice())
@@ -149,14 +170,20 @@ impl Connection {
                 }
             }
         }
-        Err(TransportError::Decode(
-            "等了 16 条消息也没等到 ClusterConfig".to_owned(),
-        ))
     }
 
     /// 读下一条普通消息。
+    ///
+    /// 读超时会返回 `Io(TimedOut)`——已经读到一半的帧留在解码器里，下次接着读，
+    /// 不会从帧中间开始解析。
     pub fn read_frame(&mut self) -> Result<Frame, TransportError> {
-        read_frame(&mut self.stream).map_err(TransportError::Io)
+        match self.decoder.read_frame(&mut self.stream)? {
+            Some(frame) => Ok(frame),
+            None => Err(TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "读超时（半帧留着）",
+            ))),
+        }
     }
 
     /// 写一条普通消息（不压缩）。
@@ -250,6 +277,7 @@ fn finish_handshake(
     let hello = read_hello(&mut stream)?;
     Ok(Connection {
         stream,
+        decoder: FrameDecoder::new(),
         device_id,
         hello,
         alpn,

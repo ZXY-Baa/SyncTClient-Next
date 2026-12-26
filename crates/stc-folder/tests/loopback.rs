@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use stc_folder::engine::FolderSync;
+use stc_folder::engine::{FetchJob, FolderSync, PlaceholderHost};
 use stc_folder::store::IndexStore;
 use stc_identity::DeviceIdentity;
+use stc_protocol::messages::FileInfo;
 use stc_transport::{accept, connect};
 
 const FOLDER: &str = "stc-test";
@@ -172,6 +173,148 @@ fn loopback_modification_beats_deletion() {
 
     assert_eq!(read(&a.root, "d.txt"), "modified");
     assert_eq!(read(&b.root, "d.txt"), "modified");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------- 占位符模式
+
+use std::collections::VecDeque;
+
+/// 假的占位符宿主：create_placeholder 建一个同大小的空文件（模仿占位符元数据），
+/// 按 FetchJob 把水合数据收下来。
+struct FakeHost {
+    root: PathBuf,
+    created: Vec<String>,
+    jobs: VecDeque<FetchJob>,
+    transferred: Vec<(String, i64, Vec<u8>)>,
+    failed: usize,
+}
+
+impl PlaceholderHost for FakeHost {
+    fn create_placeholder(&mut self, file: &FileInfo) -> Result<(), String> {
+        let rel: PathBuf = file.name.split('/').collect();
+        let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if file.r#type == stc_protocol::messages::FileInfoType::Directory as i32 {
+            fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        let zeros = vec![0u8; usize::try_from(file.size).unwrap_or(0)];
+        fs::write(&path, zeros).map_err(|e| e.to_string())?;
+        self.created.push(file.name.clone());
+        Ok(())
+    }
+
+    fn next_fetch(&mut self) -> Option<FetchJob> {
+        if let Some(job) = self.jobs.front() {
+            if self.created.contains(&job.name) {
+                return self.jobs.pop_front();
+            }
+        }
+        None
+    }
+
+    fn transfer(&mut self, job: &FetchJob, offset: i64, data: &[u8]) {
+        self.transferred.push((job.name.clone(), offset, data.to_vec()));
+    }
+
+    fn fail(&mut self, _job: &FetchJob, _offset: i64, _length: i64) {
+        self.failed += 1;
+    }
+
+    fn progress(&mut self, _job: &FetchJob, _total: i64, _done: i64) {}
+
+    fn is_cancelled(&self, _job: &FetchJob) -> bool {
+        false
+    }
+}
+
+#[test]
+fn loopback_placeholder_mode_hydrates_on_demand() {
+    let base = temp_base("placeholder");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    // A 的文件：一个小的，一个多块的（> 128 KiB → 3 块）
+    fs::write(a.root.join("small.txt"), b"hello placeholder").unwrap();
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(a.root.join("big.bin"), &big).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let b_id = b.identity.clone();
+    let b_dir = b.dir.clone();
+    let b_root = b.root.clone();
+    let a_id = a.identity.device_id();
+
+    let handle = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let conn = accept(tcp, &b_id, Some(a_id)).unwrap();
+        let store = IndexStore::open(&b_dir.join("index.db")).unwrap();
+        let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &b_root, b_id.device_id());
+        sync.enable_placeholder_mode();
+
+        let jobs = VecDeque::from([
+            FetchJob {
+                name: "small.txt".to_owned(),
+                offset: 0,
+                length: 17,
+                file_size: 17,
+                transfer_key: 1,
+                connection_key: 7,
+            },
+            FetchJob {
+                name: "big.bin".to_owned(),
+                offset: 0,
+                length: 300_000,
+                file_size: 300_000,
+                transfer_key: 2,
+                connection_key: 7,
+            },
+        ]);
+        let mut host = FakeHost {
+            root: b_root.clone(),
+            created: Vec::new(),
+            jobs,
+            transferred: Vec::new(),
+            failed: 0,
+        };
+
+        let report = sync
+            .run_mount(&mut host, Duration::from_millis(200), Some(Duration::from_secs(SECONDS)))
+            .unwrap();
+        (host.created, host.transferred, host.failed, report)
+    });
+
+    let conn = connect(&addr, &a.identity, Some(b.identity.device_id())).unwrap();
+    let store = IndexStore::open(&a.dir.join("index.db")).unwrap();
+    let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &a.root, a.identity.device_id());
+    sync.run(Duration::from_secs(SECONDS)).unwrap();
+
+    let (created, transferred, failed, report) = handle.join().unwrap();
+
+    assert!(created.contains(&"small.txt".to_owned()), "占位符：{created:?}");
+    assert!(created.contains(&"big.bin".to_owned()), "占位符：{created:?}");
+    assert_eq!(failed, 0);
+    assert_eq!(report.placeholders, 2);
+    assert_eq!(report.downloaded, 0, "占位符模式不该直接下载正文");
+
+    let mut small = Vec::new();
+    let mut big_out = vec![0u8; 300_000];
+    for (name, offset, data) in &transferred {
+        if name == "small.txt" {
+            small.extend_from_slice(data);
+        } else if name == "big.bin" {
+            let start = usize::try_from(*offset).unwrap();
+            big_out[start..start + data.len()].copy_from_slice(data);
+        }
+    }
+    assert_eq!(small, b"hello placeholder");
+    assert_eq!(big_out, big);
 
     let _ = fs::remove_dir_all(&base);
 }
