@@ -238,7 +238,10 @@ mod tests {
         assert_eq!(a.size, 5);
         assert_eq!(a.blocks.len(), 1);
         assert_eq!(a.blocks_hash.len(), 32);
-        assert_eq!(a.sequence, 1);
+        // 序号按目录列举顺序分配（各平台不一样），只要三个条目各得 1、2、3 之一即可。
+        let mut sequences: Vec<i64> = changed.iter().map(|f| f.sequence).collect();
+        sequences.sort_unstable();
+        assert_eq!(sequences, vec![1, 2, 3]);
         assert!(changed.iter().any(|f| f.name == "sub/c.txt"));
 
         // 没变 → 没有变化
