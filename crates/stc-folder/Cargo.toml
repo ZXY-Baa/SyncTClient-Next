@@ -1,0 +1,20 @@
+[package]
+name = "stc-folder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SyncTClient Next - folder index, scanning, and the sync engine"
+publish = false
+
+[dependencies]
+getrandom = "0.2"
+prost = "0.13"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+sha2 = "0.10"
+stc-identity = { version = "0.1.0", path = "../stc-identity" }
+stc-protocol = { version = "0.1.0", path = "../stc-protocol" }
+stc-transport = { version = "0.1.0", path = "../stc-transport" }
+
+[lints]
+workspace = true

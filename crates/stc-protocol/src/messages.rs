@@ -129,3 +129,141 @@ pub struct Close {
     #[prost(string, tag = "1")]
     pub reason: String,
 }
+// ---------------------------------------------------------------- Index
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Index {
+    #[prost(string, tag = "1")]
+    pub folder: String,
+    #[prost(message, repeated, tag = "2")]
+    pub files: Vec<FileInfo>,
+    #[prost(int64, tag = "3")]
+    pub last_sequence: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct IndexUpdate {
+    #[prost(string, tag = "1")]
+    pub folder: String,
+    #[prost(message, repeated, tag = "2")]
+    pub files: Vec<FileInfo>,
+    #[prost(int64, tag = "3")]
+    pub last_sequence: i64,
+    #[prost(int64, tag = "4")]
+    pub prev_sequence: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct FileInfo {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(int64, tag = "3")]
+    pub size: i64,
+    #[prost(int64, tag = "5")]
+    pub modified_s: i64,
+    #[prost(uint64, tag = "12")]
+    pub modified_by: u64,
+    #[prost(message, optional, tag = "9")]
+    pub version: Option<Vector>,
+    #[prost(int64, tag = "10")]
+    pub sequence: i64,
+    #[prost(message, repeated, tag = "16")]
+    pub blocks: Vec<BlockInfo>,
+    #[prost(bytes = "vec", tag = "17")]
+    pub symlink_target: Vec<u8>,
+    #[prost(bytes = "vec", tag = "18")]
+    pub blocks_hash: Vec<u8>,
+    #[prost(bytes = "vec", tag = "20")]
+    pub previous_blocks_hash: Vec<u8>,
+    #[prost(bytes = "vec", tag = "19")]
+    pub encrypted: Vec<u8>,
+    #[prost(enumeration = "FileInfoType", tag = "2")]
+    pub r#type: i32,
+    #[prost(uint32, tag = "4")]
+    pub permissions: u32,
+    #[prost(int32, tag = "11")]
+    pub modified_ns: i32,
+    #[prost(int32, tag = "13")]
+    pub block_size: i32,
+    #[prost(bool, tag = "6")]
+    pub deleted: bool,
+    #[prost(bool, tag = "7")]
+    pub invalid: bool,
+    #[prost(bool, tag = "8")]
+    pub no_permissions: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
+#[repr(i32)]
+pub enum FileInfoType {
+    File = 0,
+    Directory = 1,
+    SymlinkFile = 2,
+    SymlinkDirectory = 3,
+    Symlink = 4,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct BlockInfo {
+    #[prost(bytes = "vec", tag = "3")]
+    pub hash: Vec<u8>,
+    #[prost(int64, tag = "1")]
+    pub offset: i64,
+    #[prost(int32, tag = "2")]
+    pub size: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Vector {
+    #[prost(message, repeated, tag = "1")]
+    pub counters: Vec<Counter>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Counter {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(uint64, tag = "2")]
+    pub value: u64,
+}
+
+// ---------------------------------------------------------------- Request / Response
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Request {
+    #[prost(int32, tag = "1")]
+    pub id: i32,
+    #[prost(string, tag = "2")]
+    pub folder: String,
+    #[prost(string, tag = "3")]
+    pub name: String,
+    #[prost(int64, tag = "4")]
+    pub offset: i64,
+    #[prost(int32, tag = "5")]
+    pub size: i32,
+    #[prost(bytes = "vec", tag = "6")]
+    pub hash: Vec<u8>,
+    #[prost(bool, tag = "7")]
+    pub from_temporary: bool,
+    #[prost(int32, tag = "9")]
+    pub block_no: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Response {
+    #[prost(int32, tag = "1")]
+    pub id: i32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: Vec<u8>,
+    #[prost(enumeration = "ErrorCode", tag = "3")]
+    pub code: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
+#[repr(i32)]
+pub enum ErrorCode {
+    NoError = 0,
+    Generic = 1,
+    NoSuchFile = 2,
+    InvalidFile = 3,
+}

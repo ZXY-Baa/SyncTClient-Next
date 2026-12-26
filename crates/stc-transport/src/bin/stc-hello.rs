@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 use stc_identity::DeviceIdentity;
 use stc_protocol::DeviceId;
+use stc_protocol::messages::ClusterConfig;
 use stc_transport::connect;
 
 fn main() -> ExitCode {
@@ -62,38 +63,53 @@ fn main() -> ExitCode {
     println!("本机 DeviceId: {}", identity.device_id());
     println!("身份目录: {}", dir.display());
 
-    match connect(&addr, &identity, expected) {
-        Ok(session) => {
-            let peer = session.peer();
-            println!("连上了: {}", addr);
-            println!("对端 DeviceId: {}", peer.device_id);
-            println!(
-                "ALPN: {}",
-                peer.alpn
-                    .as_deref()
-                    .map_or_else(|| "（无）".to_owned(), |p| String::from_utf8_lossy(p).into_owned())
-            );
-            println!("对端 Hello:");
-            println!("  device_name:    {}", peer.hello.device_name);
-            println!("  client_name:    {}", peer.hello.client_name);
-            println!("  client_version: {}", peer.hello.client_version);
-            println!("  num_connections: {}", peer.hello.num_connections);
-            println!("对端 ClusterConfig: {} 个文件夹", peer.cluster_config.folders.len());
-            for folder in &peer.cluster_config.folders {
-                println!(
-                    "  - {} (label {:?}, type {}, stop {}), {} 台设备",
-                    folder.id,
-                    folder.label,
-                    folder.r#type,
-                    folder.stop_reason,
-                    folder.devices.len()
-                );
-            }
-            ExitCode::SUCCESS
-        }
+    let mut connection = match connect(&addr, &identity, expected) {
+        Ok(connection) => connection,
         Err(e) => {
             eprintln!("失败：{e}");
-            ExitCode::from(1)
+            return ExitCode::from(1);
         }
+    };
+
+    let ours = ClusterConfig {
+        folders: Vec::new(),
+        secondary: false,
+    };
+    if let Err(e) = connection.send_cluster_config(&ours) {
+        eprintln!("发 ClusterConfig 失败：{e}");
+        return ExitCode::from(1);
     }
+    let cluster = match connection.read_cluster_config() {
+        Ok(cluster) => cluster,
+        Err(e) => {
+            eprintln!("读 ClusterConfig 失败：{e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    println!("连上了: {addr}");
+    println!("对端 DeviceId: {}", connection.device_id());
+    println!(
+        "ALPN: {}",
+        connection
+            .alpn()
+            .map_or_else(|| "（无）".to_owned(), |p| String::from_utf8_lossy(p).into_owned())
+    );
+    println!("对端 Hello:");
+    println!("  device_name:    {}", connection.hello().device_name);
+    println!("  client_name:    {}", connection.hello().client_name);
+    println!("  client_version: {}", connection.hello().client_version);
+    println!("  num_connections: {}", connection.hello().num_connections);
+    println!("对端 ClusterConfig: {} 个文件夹", cluster.folders.len());
+    for folder in &cluster.folders {
+        println!(
+            "  - {} (label {:?}, type {}, stop {}), {} 台设备",
+            folder.id,
+            folder.label,
+            folder.r#type,
+            folder.stop_reason,
+            folder.devices.len()
+        );
+    }
+    ExitCode::SUCCESS
 }

@@ -104,6 +104,25 @@ fn contains(a: &BTreeMap<u64, u64>, b: &BTreeMap<u64, u64>) -> bool {
         .all(|(device, value)| a.get(device).is_some_and(|known| known >= value))
 }
 
+impl VersionVector {
+    /// 转成线格式的 `Vector`。
+    #[must_use]
+    pub fn to_proto(&self) -> crate::messages::Vector {
+        crate::messages::Vector {
+            counters: self
+                .counters
+                .iter()
+                .map(|(&id, &value)| crate::messages::Counter { id, value })
+                .collect(),
+        }
+    }
+
+    /// 从线格式的 `Vector` 还原。
+    #[must_use]
+    pub fn from_proto(vector: &crate::messages::Vector) -> Self {
+        Self::from_counters(vector.counters.iter().map(|c| (c.id, c.value)))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

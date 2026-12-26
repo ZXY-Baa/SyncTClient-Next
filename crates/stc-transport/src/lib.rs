@@ -1,4 +1,4 @@
-//! 连接与 BEP 握手：TCP → TLS 1.3（ALPN `bep/1.0`）→ Hello → ClusterConfig。
+//! 连接与 BEP 握手：TCP → TLS 1.3（ALPN `bep/1.0`）→ Hello；ClusterConfig 由调用方收发。
 //!
 //! 第一版只走 TCP、一个地址、阻塞式实现：不发现、不并行拨号、不中继。
 
@@ -72,33 +72,65 @@ impl From<IdentityError> for TransportError {
     }
 }
 
-/// 握完手知道的对方情况。
-#[derive(Debug, Clone, PartialEq)]
-pub struct Peer {
-    /// 从对端证书算出的 DeviceId。
-    pub device_id: DeviceId,
-    /// 对端的 Hello。
-    pub hello: Hello,
-    /// 对端发来的 ClusterConfig。
-    pub cluster_config: ClusterConfig,
-    /// TLS 协商出的 ALPN（应该等于 `bep/1.0`）。
-    pub alpn: Option<Vec<u8>>,
-}
-
-/// 已握手的连接。
-pub struct Session {
-    stream: Box<dyn ReadWrite>,
-    peer: Peer,
-}
-
 /// 既能读又能写的东西（TLS 流）。
 pub trait ReadWrite: Read + Write + Send {}
 impl<T: Read + Write + Send + ?Sized> ReadWrite for T {}
 
-impl Session {
+/// TLS 握手并互发了 Hello 的连接。
+///
+/// ClusterConfig 还没发，也还没读对方的 —— 收发都由调用方决定，
+/// 因为要把对端的 ClusterConfig 读进来以后才能构造自己的。
+pub struct Connection {
+    stream: Box<dyn ReadWrite>,
+    device_id: DeviceId,
+    hello: Hello,
+    alpn: Option<Vec<u8>>,
+}
+
+impl Connection {
+    /// 从对端证书算出来的 DeviceId。
     #[must_use]
-    pub fn peer(&self) -> &Peer {
-        &self.peer
+    pub fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    #[must_use]
+    pub fn hello(&self) -> &Hello {
+        &self.hello
+    }
+
+    #[must_use]
+    pub fn alpn(&self) -> Option<&[u8]> {
+        self.alpn.as_deref()
+    }
+
+    /// 发一条 ClusterConfig。
+    pub fn send_cluster_config(&mut self, config: &ClusterConfig) -> Result<(), TransportError> {
+        write_frame(&mut self.stream, MessageType::ClusterConfig, &config.encode_to_vec())
+            .map_err(TransportError::Io)
+    }
+
+    /// 读对端的 ClusterConfig（中途的 Ping 跳过）。
+    pub fn read_cluster_config(&mut self) -> Result<ClusterConfig, TransportError> {
+        for _ in 0..16 {
+            let frame = self.read_frame()?;
+            match frame.message_type {
+                MessageType::ClusterConfig => {
+                    return ClusterConfig::decode(frame.payload.as_slice())
+                        .map_err(|e| TransportError::Decode(format!("ClusterConfig：{e}")));
+                }
+                MessageType::Ping => continue,
+                other => {
+                    return Err(TransportError::UnexpectedMessage {
+                        expected: MessageType::ClusterConfig,
+                        got: other,
+                    });
+                }
+            }
+        }
+        Err(TransportError::Decode(
+            "等了 16 条消息也没等到 ClusterConfig".to_owned(),
+        ))
     }
 
     /// 读下一条普通消息。
@@ -113,28 +145,6 @@ impl Session {
         payload: &[u8],
     ) -> Result<(), TransportError> {
         write_frame(&mut self.stream, message_type, payload).map_err(TransportError::Io)
-    }
-
-    /// 拆掉这层壳，拿回底下的流（以后要挂异步引擎时用）。
-    #[must_use]
-    pub fn into_inner(self) -> Box<dyn ReadWrite> {
-        self.stream
-    }
-}
-
-impl Read for Session {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.read(buf)
-    }
-}
-
-impl Write for Session {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
     }
 }
 
@@ -155,14 +165,14 @@ pub fn local_hello() -> Hello {
     }
 }
 
-/// 连上一个 BEP 端点，握手完返回 Session。
+/// 连上一个 BEP 端点：TCP → TLS → 校验 DeviceId → 交换 Hello。
 ///
-/// `expected` 给了就必须等于从对端证书算出的 DeviceId。
+/// 返回的连接上还没有 Exchange ClusterConfig（调用方自己来做）。
 pub fn connect(
     addr: &str,
     identity: &DeviceIdentity,
     expected: Option<DeviceId>,
-) -> Result<Session, TransportError> {
+) -> Result<Connection, TransportError> {
     let tcp = TcpStream::connect(addr)?;
     tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -182,24 +192,15 @@ pub fn connect(
     let device_id = device_id_from_certs(certs)?;
     check_peer(device_id, identity, expected)?;
 
-    let (hello, cluster_config) = exchange(&mut tls)?;
-    Ok(Session {
-        stream: Box::new(tls),
-        peer: Peer {
-            device_id,
-            hello,
-            cluster_config,
-            alpn,
-        },
-    })
+    finish_handshake(Box::new(tls), device_id, alpn)
 }
 
-/// 接受一条连进来的 TCP 流，握手完返回 Session。
+/// 接受一条连进来的 TCP 流：TLS → 校验 DeviceId → 交换 Hello。
 pub fn accept(
     tcp: TcpStream,
     identity: &DeviceIdentity,
     expected: Option<DeviceId>,
-) -> Result<Session, TransportError> {
+) -> Result<Connection, TransportError> {
     tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let _ = tcp.set_nodelay(true);
@@ -216,15 +217,21 @@ pub fn accept(
     let device_id = device_id_from_certs(certs)?;
     check_peer(device_id, identity, expected)?;
 
-    let (hello, cluster_config) = exchange(&mut tls)?;
-    Ok(Session {
-        stream: Box::new(tls),
-        peer: Peer {
-            device_id,
-            hello,
-            cluster_config,
-            alpn,
-        },
+    finish_handshake(Box::new(tls), device_id, alpn)
+}
+
+fn finish_handshake(
+    mut stream: Box<dyn ReadWrite>,
+    device_id: DeviceId,
+    alpn: Option<Vec<u8>>,
+) -> Result<Connection, TransportError> {
+    write_hello(&mut stream, &local_hello())?;
+    let hello = read_hello(&mut stream)?;
+    Ok(Connection {
+        stream,
+        device_id,
+        hello,
+        alpn,
     })
 }
 
@@ -257,45 +264,18 @@ fn check_peer(
     Ok(())
 }
 
-/// 双方互发 Hello，然后 ClusterConfig。返回对端的 Hello 和 ClusterConfig。
-fn exchange<S: Read + Write>(stream: &mut S) -> Result<(Hello, ClusterConfig), TransportError> {
-    write_hello(stream, &local_hello())?;
-    let hello = read_hello(stream)?;
-
-    let mine = ClusterConfig {
-        folders: Vec::new(),
-        secondary: false,
-    };
-    write_frame(stream, MessageType::ClusterConfig, &mine.encode_to_vec())?;
-
-    for _ in 0..16 {
-        let frame = read_frame(stream)?;
-        match frame.message_type {
-            MessageType::ClusterConfig => {
-                let cluster_config = ClusterConfig::decode(frame.payload.as_slice())
-                    .map_err(|e| TransportError::Decode(format!("ClusterConfig：{e}")))?;
-                return Ok((hello, cluster_config));
-            }
-            MessageType::Ping => continue,
-            other => {
-                return Err(TransportError::UnexpectedMessage {
-                    expected: MessageType::ClusterConfig,
-                    got: other,
-                });
-            }
-        }
-    }
-
-    Err(TransportError::Decode(
-        "等了 16 条消息也没等到 ClusterConfig".to_owned(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
+
+    fn empty_cluster() -> ClusterConfig {
+        ClusterConfig {
+            folders: Vec::new(),
+            secondary: false,
+        }
+    }
 
     #[test]
     fn loopback_handshake_exchanges_hello_and_cluster_config() {
@@ -309,17 +289,24 @@ mod tests {
         let expected_client = client_id.device_id();
         let handle = thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
-            accept(tcp, &server_identity, Some(expected_client)).unwrap()
+            let mut conn = accept(tcp, &server_identity, Some(expected_client)).unwrap();
+            conn.send_cluster_config(&empty_cluster()).unwrap();
+            let cc = conn.read_cluster_config().unwrap();
+            assert_eq!(conn.device_id(), expected_client);
+            assert_eq!(conn.hello().client_name, "synctclient-next");
+            assert_eq!(conn.alpn(), Some(b"bep/1.0".as_slice()));
+            (conn.device_id(), cc)
         });
 
-        let client = connect(&addr, &client_id, Some(server_id.device_id())).unwrap();
-        assert_eq!(client.peer().device_id, server_id.device_id());
-        assert_eq!(client.peer().hello.client_name, "synctclient-next");
-        assert_eq!(client.peer().alpn.as_deref(), Some(b"bep/1.0".as_slice()));
+        let mut client = connect(&addr, &client_id, Some(server_id.device_id())).unwrap();
+        let cc = client.read_cluster_config().unwrap();
+        client.send_cluster_config(&empty_cluster()).unwrap();
+        assert_eq!(client.device_id(), server_id.device_id());
+        assert_eq!(client.alpn(), Some(b"bep/1.0".as_slice()));
+        assert!(cc.folders.is_empty());
 
-        let server = handle.join().unwrap();
-        assert_eq!(server.peer().device_id, client_id.device_id());
-        assert_eq!(server.peer().alpn.as_deref(), Some(b"bep/1.0".as_slice()));
+        let (server_saw, _) = handle.join().unwrap();
+        assert_eq!(server_saw, client_id.device_id());
     }
 
     #[test]
