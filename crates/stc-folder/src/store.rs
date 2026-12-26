@@ -76,9 +76,24 @@ impl IndexStore {
         Ok(max)
     }
 
-    /// 下一个序号。
+    /// 下一个序号。单调递增，靠 meta 里的高水位记着：
+    /// 下载来的条目序号是 0，会把 `MAX(sequence)` 拉回去，不能靠它。
     pub fn next_sequence(&self) -> Result<i64, FolderError> {
-        Ok(self.max_sequence()? + 1)
+        let next = self.last_sequence()? + 1;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('next_sequence', ?1)",
+            params![next.to_string()],
+        )?;
+        Ok(next)
+    }
+
+    /// 已经分配过的最大序号（meta 高水位与现有条目的较大者）。
+    pub fn last_sequence(&self) -> Result<i64, FolderError> {
+        let stored: i64 = self
+            .meta("next_sequence")?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        Ok(stored.max(self.max_sequence()?))
     }
 
     /// 本地条目。

@@ -15,6 +15,7 @@ sha2 = "0.10"
 stc-identity = { version = "0.1.0", path = "../stc-identity" }
 stc-protocol = { version = "0.1.0", path = "../stc-protocol" }
 stc-transport = { version = "0.1.0", path = "../stc-transport" }
+time = "0.3"
 
 [lints]
 workspace = true

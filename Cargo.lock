@@ -622,6 +622,7 @@ dependencies = [
  "stc-identity",
  "stc-protocol",
  "stc-transport",
+ "time",
 ]
 
 [[package]]

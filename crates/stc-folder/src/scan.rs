@@ -18,13 +18,41 @@ pub fn scan(root: &Path, store: &IndexStore, own: DeviceId) -> Result<Vec<FileIn
     let mut changed = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    for (name, path) in walk(root)? {
+    for (name, path, is_dir) in walk(root)? {
         seen.insert(name.clone());
 
-        let meta = std::fs::metadata(&path)?;
-        if !meta.is_file() {
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+
+        if is_dir {
+            let known = store.local(&name)?;
+            if let Some(k) = &known {
+                if !k.deleted && k.r#type == FileInfoType::Directory as i32 {
+                    continue;
+                }
+            }
+            let (modified_s, modified_ns) = split_time(meta.modified().unwrap_or(UNIX_EPOCH));
+            let mut version = previous_version(&known, store, &name).unwrap_or_default();
+            version.bump(own.short_id());
+            let file = FileInfo {
+                name: name.clone(),
+                r#type: FileInfoType::Directory as i32,
+                modified_s,
+                modified_ns,
+                modified_by: own.short_id(),
+                version: Some(version.to_proto()),
+                sequence: store.next_sequence()?,
+                no_permissions: true,
+                permissions: 0,
+                ..Default::default()
+            };
+            store.put_local(&file)?;
+            changed.push(file);
             continue;
         }
+
         let size = meta.len();
         let (modified_s, modified_ns) = split_time(meta.modified().unwrap_or(UNIX_EPOCH));
 
@@ -134,13 +162,17 @@ pub(crate) fn split_time(time: SystemTime) -> (i64, i32) {
     }
 }
 
-fn walk(root: &Path) -> Result<Vec<(String, PathBuf)>, FolderError> {
+fn walk(root: &Path) -> Result<Vec<(String, PathBuf, bool)>, FolderError> {
     let mut out = Vec::new();
     walk_dir(root, root, &mut out)?;
     Ok(out)
 }
 
-fn walk_dir(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), FolderError> {
+fn walk_dir(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf, bool)>,
+) -> Result<(), FolderError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
@@ -157,20 +189,24 @@ fn walk_dir(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result
             if name == ".stfolder" || name == ".stversions" {
                 continue;
             }
+            out.push((relative_name(root, &path)?, path.clone(), true));
             walk_dir(root, &path, out)?;
         } else if file_type.is_file() {
-            let relative = path
-                .strip_prefix(root)
-                .map_err(|e| FolderError::Other(e.to_string()))?;
-            let joined = relative
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.push((joined, path));
+            out.push((relative_name(root, &path)?, path, false));
         }
     }
     Ok(())
+}
+
+fn relative_name(root: &Path, path: &Path) -> Result<String, FolderError> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|e| FolderError::Other(e.to_string()))?;
+    Ok(relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/"))
 }
 
 #[cfg(test)]
@@ -196,7 +232,8 @@ mod tests {
         std::fs::write(root.join("sub/c.txt"), b"nested").unwrap();
 
         let changed = scan(&root, &store, own).unwrap();
-        assert_eq!(changed.len(), 2);
+        assert_eq!(changed.len(), 3);
+        assert!(changed.iter().any(|f| f.name == "sub"));
         let a = changed.iter().find(|f| f.name == "a.txt").unwrap();
         assert_eq!(a.size, 5);
         assert_eq!(a.blocks.len(), 1);
@@ -220,7 +257,7 @@ mod tests {
         assert_eq!(changed.len(), 1);
         let a2 = &changed[0];
         assert_eq!(a2.name, "a.txt");
-        assert_eq!(a2.sequence, 3);
+        assert!(a2.sequence > a.sequence);
         let v1 = VersionVector::from_proto(a.version.as_ref().unwrap());
         let v2 = VersionVector::from_proto(a2.version.as_ref().unwrap());
         assert_eq!(v2.compare(&v1), stc_protocol::version_vector::VersionOrder::Newer);

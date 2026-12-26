@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 
 use stc_protocol::DeviceId;
 use stc_protocol::messages::{
-    ClusterConfig, Device, ErrorCode, FileInfo, Folder, FolderType, Index, IndexUpdate, MessageType,
-    Ping, Request, Response,
+    Close, ClusterConfig, Device, ErrorCode, FileInfo, FileInfoType, Folder, FolderType, Index,
+    IndexUpdate, MessageType, Ping, Request, Response, Vector,
 };
 use stc_protocol::version_vector::{VersionOrder, VersionVector};
 use stc_protocol::wire::Frame;
@@ -46,6 +46,7 @@ pub struct FolderSync {
     last_sent: i64,
     queue: VecDeque<FileInfo>,
     report: SyncReport,
+    closing: bool,
 }
 
 impl FolderSync {
@@ -72,34 +73,27 @@ impl FolderSync {
             last_sent: 0,
             queue: VecDeque::new(),
             report: SyncReport::default(),
+            closing: false,
         }
     }
 
     /// 握手之后的整段流程。
     pub fn run(&mut self, duration: Duration) -> Result<SyncReport, FolderError> {
-        // 1. 对端的 ClusterConfig（里面有它的索引 ID）
-        let peer_cc = self.conn.read_cluster_config()?;
-        let peer_index_id = peer_cc
-            .folders
-            .iter()
-            .find(|f| f.id == self.folder_id)
-            .and_then(|f| {
-                f.devices
-                    .iter()
-                    .find(|d| d.id.as_slice() == self.peer.as_bytes().as_slice())
-            })
-            .map_or(0, |d| d.index_id);
+        // 读超时调短：超时不是错误，是看一眼本地有没有变化的时机。
+        let _ = self.conn.set_read_timeout(Duration::from_millis(1000));
 
-        // 2. 扫一遍本地（新建的条目拿序号）
+        // 1. 扫一遍本地（新建的条目拿序号）
         let initial = scan::scan(&self.root, &self.store, self.own)?;
         let our_index_id = self.store.index_id()?;
-        let our_max = self.store.max_sequence()?;
+        let our_max = self.store.last_sequence()?;
         println!(
             "[扫描] {} 个本地变化，索引 ID {our_index_id}，最大序号 {our_max}",
             initial.len()
         );
 
-        // 3. 回我们的 ClusterConfig
+        // 2. 先发我们的 ClusterConfig —— 两边都先发再读，不互相等。
+        //    对端设备那一项说自己什么都不知道（index_id 0）——这正是实情：
+        //    对端的索引我们每次连接都当作全量重收，不做 delta。
         let own_device = Device {
             id: self.own.as_bytes().to_vec(),
             max_sequence: our_max,
@@ -109,7 +103,7 @@ impl FolderSync {
         let peer_device = Device {
             id: self.peer.as_bytes().to_vec(),
             max_sequence: 0,
-            index_id: peer_index_id,
+            index_id: 0,
             ..Default::default()
         };
         let cluster = ClusterConfig {
@@ -123,6 +117,15 @@ impl FolderSync {
             secondary: false,
         };
         self.conn.send_cluster_config(&cluster)?;
+
+        // 3. 读对端的 ClusterConfig
+        let peer_cc = self.conn.read_cluster_config()?;
+        let has_folder = peer_cc.folders.iter().any(|f| f.id == self.folder_id);
+        println!(
+            "[对端 ClusterConfig] {} 个文件夹，{}我们的文件夹",
+            peer_cc.folders.len(),
+            if has_folder { "有" } else { "没有" }
+        );
 
         // 4. 首包：Index（全量，只含序号 > 0 的）
         let mine = self.store.local_since(0)?;
@@ -142,6 +145,9 @@ impl FolderSync {
             match self.conn.read_frame() {
                 Ok(frame) => {
                     self.handle(&frame)?;
+                    if self.closing {
+                        break;
+                    }
                     self.drain_queue()?;
                 }
                 Err(TransportError::Io(e))
@@ -155,10 +161,29 @@ impl FolderSync {
                         break;
                     }
                 }
+                Err(TransportError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    println!("[结束] 对端断开了连接");
+                    break;
+                }
                 Err(e) => return Err(e.into()),
             }
         }
 
+        let _ = self.conn.write_frame(
+            MessageType::Close,
+            &Close {
+                reason: "stc-sync done".to_owned(),
+            }
+            .encode_to_vec(),
+        );
         Ok(self.report.clone())
     }
 
@@ -195,7 +220,8 @@ impl FolderSync {
             MessageType::Request => self.serve_request(&frame.payload)?,
             MessageType::Ping => self.conn.write_frame(MessageType::Ping, &Ping {}.encode_to_vec())?,
             MessageType::Close => {
-                return Err(FolderError::Other("对端关闭了连接".to_owned()));
+                println!("[结束] 对端关闭了连接");
+                self.closing = true;
             }
             MessageType::Response => {
                 // 没在等的话就当没看见（理论上不会发生）
@@ -212,20 +238,95 @@ impl FolderSync {
                 self.apply_deletion(file)?;
                 continue;
             }
-            if self.needs_download(file)? {
-                self.queue.push_back(file.clone());
+            if file.r#type == FileInfoType::Directory as i32 {
+                self.take_directory(file)?;
+                continue;
+            }
+            match self.decide(file)? {
+                Decision::Nothing => {}
+                Decision::Download => self.queue.push_back(file.clone()),
+                Decision::Conflict => self.resolve_conflict(file)?,
             }
         }
         Ok(())
     }
 
-    fn needs_download(&self, file: &FileInfo) -> Result<bool, FolderError> {
+    /// 并发版本（两边同时改了）：跟 Syncthing 一样——
+    /// 修改时间较新的赢（相同再按版本向量比）。
+    /// 赢的一方把自己的向量和对方合并后通告；输的一方把本地文件复制成
+    /// 冲突副本，接受赢的版本。
+    fn resolve_conflict(&mut self, file: &FileInfo) -> Result<(), FolderError> {
+        let Some(local) = self.store.local(&file.name)? else {
+            self.queue.push_back(file.clone());
+            return Ok(());
+        };
+
+        if wins_conflict(&local, file) {
+            let merged = merge_versions(local.version.as_ref(), file.version.as_ref());
+            let mut updated = local.clone();
+            updated.version = Some(merged);
+            updated.sequence = self.store.next_sequence()?;
+            self.store.put_local(&updated)?;
+            println!(
+                "[冲突] {}：本地版本胜出（修改时间更新），合并版本向量并通告",
+                file.name
+            );
+            self.announce(vec![updated])?;
+        } else {
+            match self.make_conflict_copy(&file.name) {
+                Ok(Some(copy)) => println!("[冲突] {}：本地版本复制成 {copy}", file.name),
+                Ok(None) => println!("[冲突] {}：本地没有内容", file.name),
+                Err(e) => println!("[冲突] {}：副本写不出来（{e}）", file.name),
+            }
+            let mut incoming = file.clone();
+            incoming.version = Some(merge_versions(local.version.as_ref(), file.version.as_ref()));
+            println!("[冲突] {}：采用对端的版本", file.name);
+            self.queue.push_back(incoming);
+        }
+        Ok(())
+    }
+
+    /// 发一条 IndexUpdate（本地序号已经分配好）。
+    fn announce(&mut self, files: Vec<FileInfo>) -> Result<(), FolderError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let last = files
+            .iter()
+            .map(|f| f.sequence)
+            .max()
+            .unwrap_or(self.last_sent);
+        let update = IndexUpdate {
+            folder: self.folder_id.clone(),
+            files,
+            last_sequence: last,
+            prev_sequence: self.last_sent,
+        };
+        self.conn
+            .write_frame(MessageType::IndexUpdate, &update.encode_to_vec())?;
+        self.last_sent = last;
+        self.report.updates_sent += 1;
+        Ok(())
+    }
+
+    /// 对端的目录条目：建目录，记下来（序号 0）。
+    fn take_directory(&mut self, file: &FileInfo) -> Result<(), FolderError> {
+        let path = self.local_path(&file.name)?;
+        std::fs::create_dir_all(&path)?;
+        let mut record = file.clone();
+        record.sequence = 0;
+        self.store.put_local(&record)?;
+        Ok(())
+    }
+
+    /// 决定要不要拉这个对端条目。
+    fn decide(&self, file: &FileInfo) -> Result<Decision, FolderError> {
         let local = self.store.local(&file.name)?;
         let Some(local) = local else {
-            return Ok(true);
+            return Ok(Decision::Download);
         };
         if local.deleted {
-            return Ok(true);
+            return Ok(Decision::Download);
         }
         let local_version = local
             .version
@@ -237,7 +338,52 @@ impl FolderSync {
             .as_ref()
             .map(VersionVector::from_proto)
             .unwrap_or_default();
-        Ok(remote_version.compare(&local_version) == VersionOrder::Newer)
+        Ok(match remote_version.compare(&local_version) {
+            VersionOrder::Newer => Decision::Download,
+            VersionOrder::Equal | VersionOrder::Older => Decision::Nothing,
+            VersionOrder::Concurrent => Decision::Conflict,
+        })
+    }
+
+    /// 把本地这一版复制成冲突副本，不动原文件。
+    ///
+    /// 名字同 Syncthing：`stem.sync-conflict-yyyyMMdd-HHmmss-设备.ext`。
+    /// 复制而不是改名：改名的话在下载对端版本之前原名字是空的。
+    fn make_conflict_copy(&self, name: &str) -> Result<Option<String>, FolderError> {
+        let path = self.local_path(name)?;
+        if !path.is_file() {
+            return Ok(None);
+        }
+
+        let modified = std::fs::metadata(&path)?
+            .modified()
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let stamp = format_stamp(modified);
+
+        let slash = name.rfind('/').map_or(0, |i| i + 1);
+        let dot = name.rfind('.').filter(|&i| i >= slash).unwrap_or(name.len());
+        let (stem, ext) = name.split_at(dot);
+        let tag = self.own.short();
+
+        for attempt in 0..4 {
+            let candidate = if attempt == 0 {
+                format!("{stem}.sync-conflict-{stamp}-{tag}{ext}")
+            } else {
+                format!("{stem}.sync-conflict-{stamp}-{tag}-{attempt}{ext}")
+            };
+            let target = self.local_path(&candidate)?;
+            if target.exists() {
+                if attempt == 0 {
+                    return Ok(Some(candidate));
+                }
+                continue;
+            }
+            if std::fs::copy(&path, &target).is_ok() {
+                return Ok(Some(candidate));
+            }
+        }
+
+        Err(FolderError::Data(format!("冲突副本写不出来：{name}")))
     }
 
     fn apply_deletion(&mut self, file: &FileInfo) -> Result<(), FolderError> {
@@ -248,7 +394,11 @@ impl FolderSync {
             return Ok(());
         }
         let path = self.local_path(&file.name)?;
-        let _ = std::fs::remove_file(&path);
+        if local.r#type == FileInfoType::Directory as i32 {
+            let _ = std::fs::remove_dir(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
         let mut record = file.clone();
         record.sequence = 0;
         self.store.put_local(&record)?;
@@ -257,7 +407,7 @@ impl FolderSync {
 
     fn drain_queue(&mut self) -> Result<(), FolderError> {
         while let Some(file) = self.queue.pop_front() {
-            if !self.needs_download(&file)? {
+            if matches!(self.decide(&file)?, Decision::Nothing) {
                 continue;
             }
             match self.download(&file) {
@@ -317,7 +467,18 @@ impl FolderSync {
 
     fn wait_response(&mut self, id: i32) -> Result<Vec<u8>, FolderError> {
         loop {
-            let frame = self.conn.read_frame()?;
+            let frame = match self.conn.read_frame() {
+                Ok(frame) => frame,
+                Err(TransportError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             match frame.message_type {
                 MessageType::Response => {
                     let response = Response::decode(frame.payload.as_slice())?;
@@ -455,4 +616,66 @@ impl FolderSync {
         }
         Ok(out)
     }
+}
+/// 对一个对端条目的判断。
+enum Decision {
+    Nothing,
+    Download,
+    Conflict,
+}
+
+/// `yyyyMMdd-HHmmss`（UTC），跟 Syncthing / 旧客户端一样。
+fn format_stamp(time: SystemTime) -> String {
+    let dt = time::OffsetDateTime::from(time);
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        dt.year(),
+        u8::from(dt.month()),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    )
+}
+
+
+
+/// 并发时谁赢：修改时间较新的赢；相同则按版本向量比（Syncthing 的 ConcurrentGreater）。
+fn wins_conflict(a: &FileInfo, b: &FileInfo) -> bool {
+    if a.invalid != b.invalid {
+        return !a.invalid;
+    }
+    if a.modified_s != b.modified_s {
+        return a.modified_s > b.modified_s;
+    }
+    if a.modified_ns != b.modified_ns {
+        return a.modified_ns > b.modified_ns;
+    }
+
+    let va = a
+        .version
+        .as_ref()
+        .map(VersionVector::from_proto)
+        .unwrap_or_default();
+    let vb = b
+        .version
+        .as_ref()
+        .map(VersionVector::from_proto)
+        .unwrap_or_default();
+    let ids: std::collections::BTreeSet<u64> = va.iter().map(|(id, _)| id).chain(vb.iter().map(|(id, _)| id)).collect();
+    for id in ids {
+        let x = va.get(id);
+        let y = vb.get(id);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+/// 两个版本向量取并：每个设备的计数器取最大值。
+fn merge_versions(a: Option<&Vector>, b: Option<&Vector>) -> Vector {
+    let va = a.map(VersionVector::from_proto).unwrap_or_default();
+    let vb = b.map(VersionVector::from_proto).unwrap_or_default();
+    VersionVector::from_counters(va.iter().chain(vb.iter())).to_proto()
 }

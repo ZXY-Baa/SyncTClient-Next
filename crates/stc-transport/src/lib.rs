@@ -72,9 +72,25 @@ impl From<IdentityError> for TransportError {
     }
 }
 
-/// 既能读又能写的东西（TLS 流）。
-pub trait ReadWrite: Read + Write + Send {}
-impl<T: Read + Write + Send + ?Sized> ReadWrite for T {}
+/// 既能读又能写的东西（TLS 流），外加它的读超时。
+///
+/// 不能靠 `TcpStream::try_clone()` 的另一份句柄来设：在 Windows 上那份句柄
+/// 不共享这个超时（实测：克隆上设 300ms，原流还是等到 5 秒后的 EOF）。
+pub trait ReadWrite: Read + Write + Send {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()>;
+}
+
+impl ReadWrite for StreamOwned<ClientConnection, TcpStream> {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.sock.set_read_timeout(timeout)
+    }
+}
+
+impl ReadWrite for StreamOwned<ServerConnection, TcpStream> {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.sock.set_read_timeout(timeout)
+    }
+}
 
 /// TLS 握手并互发了 Hello 的连接。
 ///
@@ -102,6 +118,11 @@ impl Connection {
     #[must_use]
     pub fn alpn(&self) -> Option<&[u8]> {
         self.alpn.as_deref()
+    }
+
+    /// 设置读超时。超时不算错误：读超时后可以干点别的再继续读。
+    pub fn set_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.stream.set_read_timeout(Some(timeout))
     }
 
     /// 发一条 ClusterConfig。
