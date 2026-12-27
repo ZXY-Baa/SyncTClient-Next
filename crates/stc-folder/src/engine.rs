@@ -131,6 +131,9 @@ pub struct FolderSync {
     placeholder_queue: VecDeque<FileInfo>,
     /// 缓存上限（字节）；0 = 不限。
     cache_limit: i64,
+    /// 等块时多久补报一次进度。Windows 的 FETCH_DATA 回调 60 秒收不到任何进度
+    /// 就会失败；等一个慢块时不能一直不吭声。
+    fetch_heartbeat: Duration,
     /// 已水合的缓存账本：name → (水合时间 unix 秒, 字节数)。
     hydrated: HashMap<String, (i64, i64)>,
     /// 驱逐失败/暂不能驱逐的文件，到这个时刻之前不再试。
@@ -176,6 +179,7 @@ impl FolderSync {
             placeholder: false,
             placeholder_queue: VecDeque::new(),
             cache_limit: 0,
+            fetch_heartbeat: Duration::from_secs(10),
             hydrated: HashMap::new(),
             evict_retry: HashMap::new(),
             pin_hydrate_requested: HashSet::new(),
@@ -189,6 +193,12 @@ impl FolderSync {
     /// 设置缓存上限（字节）；0 表示不限。
     pub fn set_cache_limit(&mut self, bytes: i64) {
         self.cache_limit = bytes;
+    }
+
+    /// 等一个块时，最迟多久补报一次进度（默认 10 秒；Windows 的 FETCH_DATA
+    /// 回调 60 秒没收到进度就超时）。主要给测试调短用。
+    pub fn set_fetch_heartbeat_interval(&mut self, interval: Duration) {
+        self.fetch_heartbeat = interval;
     }
 
     /// 现在缓存里有多少已水合的字节。
@@ -523,6 +533,11 @@ impl FolderSync {
         println!("[水合] {} [{start}..{end})", job.name);
         let total = end - start;
         let mut done: i64 = 0;
+        // Windows 的 FETCH_DATA 回调 60 秒收不到任何进度会失败。等慢块时读超时
+        // （200ms）会不停回来，就在 wait_response 的 idle 回调里按 fetch_heartbeat
+        // 补报当前进度（done 可能一直没变）；每块完成后的进度上报照旧。
+        let heartbeat = self.fetch_heartbeat;
+        let mut last_report = Instant::now();
 
         for (position, block) in peer_file.blocks.iter().enumerate() {
             let block_end = block.offset + i64::from(block.size);
@@ -549,7 +564,13 @@ impl FolderSync {
             self.conn
                 .write_frame(MessageType::Request, &request.encode_to_vec())?;
 
-            let data = match self.wait_response(id) {
+            let data = match self.wait_response_with(id, || {
+                if last_report.elapsed() >= heartbeat {
+                    host.progress(job, total, done);
+                    println!("[水合] {}：仍在等块（{done}/{total} B，心跳）", job.name);
+                    last_report = Instant::now();
+                }
+            }) {
                 Ok(data) => data,
                 Err(e) => {
                     println!("[水合] {}：取块失败 {e}", job.name);
@@ -568,6 +589,7 @@ impl FolderSync {
             host.transfer(job, block.offset, &data);
             done = (done + data.len() as i64).min(total);
             host.progress(job, total, done);
+            last_report = Instant::now();
         }
 
         println!("[水合] {} 完成（{done}/{total} B）", job.name);
@@ -1101,7 +1123,18 @@ impl FolderSync {
     }
 
     fn wait_response(&mut self, id: i32) -> Result<Vec<u8>, FolderError> {
+        self.wait_response_with(id, || {})
+    }
+
+    /// 同 `wait_response`；每轮循环（包括读超时）都先调一次 `on_idle`。
+    /// 水合时用它按时间补报进度（Windows 的 FETCH_DATA 有 60 秒超时）。
+    fn wait_response_with<F: FnMut()>(
+        &mut self,
+        id: i32,
+        mut on_idle: F,
+    ) -> Result<Vec<u8>, FolderError> {
         loop {
+            on_idle();
             let frame = match self.conn.read_frame() {
                 Ok(frame) => frame,
                 Err(TransportError::Io(e))

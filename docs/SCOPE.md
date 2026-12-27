@@ -34,8 +34,6 @@
   `FETCH_DATA` → 按块 `Request` → 校验 → `CfExecute(TRANSFER_DATA)`；loopback 占位符测试 + 对官方
   Syncthing v2.2.0 实测（占位符 → 读 → 水合，300 KB / 3 块）
 
-  里程碑 4 留下的口子：
-  - 没有做 `CfReportProviderProgress` 的定时心跳（只在每块之后报一次）
 - [x] 5. 固定 / 释放 / 驱逐证明 / 缓存上限 / 崩溃恢复
   - 驱逐证明：版本向量相等、大小 / `blocks_hash` / 块列表一致，且磁盘上的大小、mtime 没变过
   - 缓存上限 `--cache-mb`：超了从最久没水合的开始 `CfDehydratePlaceholder` 脱水；文件在用就过 2 秒再试
@@ -67,8 +65,13 @@
       （Syncthing 的冲突测试要求双方同时编辑后每边各有一个同名冲突副本）；赢家保留自己的版本即可
     - 实测：本地胜出 → Syncthing 生成 `confA.sync-conflict-*` 并通告（45 B），我们建占位符；
       远端胜出 → 我方冲突副本 `confB.sync-conflict-*`（40 B）同步到 Syncthing；再同步一轮 0 变化、无循环
+  - 水合进度心跳：等慢块时读超时循环（200ms）每 10 秒补报一次 `CfReportProviderProgress`（当前 done），
+    重置 Windows `FETCH_DATA` 回调的 60 秒超时（官方文档：该调用会重置超时）；每块完成后的上报照旧。
+    loopback 用 100ms 心跳 + 慢速假对端（700ms 才回块）验证等块期间至少补报过一次 `done=0`；
+    真实 CFAPI：挂起对端 72 秒再读占位符，读取阻塞 75.36 秒、期间 7 次心跳，恢复对端后水合成功（34/34 B）
 - [ ] 6. 之后：托盘 UI、发现 / 中继 / QUIC、其他平台
 
 ## 里程碑 5 还没补的
 
-- 没有周期性的 `CfReportProviderProgress` 心跳（只有每块之后报一次）
+- 部分水合（只请求了文件的一段）完成后 `hydrated` 仍按整文件记账 → 缓存统计偏大，需要区间级/水位记账
+- 多条 `FETCH_DATA` 仍串行处理：排在后面的请求在轮到自己之前没有心跳，前面的大文件拖过 60 秒时仍可能超时

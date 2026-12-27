@@ -204,6 +204,8 @@ struct FakeHost {
     dehydrated: Vec<String>,
     /// 测试开始时哪些文件算“已水合”（引擎重启后按它重建缓存账本）。
     hydrated: Vec<String>,
+    /// 引擎上报过的进度：name → (total, done)。用来检查等慢块时的心跳。
+    progress: Vec<(String, i64, i64)>,
 }
 
 impl PlaceholderHost for FakeHost {
@@ -265,7 +267,9 @@ impl PlaceholderHost for FakeHost {
         self.failed += 1;
     }
 
-    fn progress(&mut self, _job: &FetchJob, _total: i64, _done: i64) {}
+    fn progress(&mut self, job: &FetchJob, total: i64, done: i64) {
+        self.progress.push((job.name.clone(), total, done));
+    }
 
     fn is_cancelled(&self, _job: &FetchJob) -> bool {
         false
@@ -382,6 +386,7 @@ fn loopback_placeholder_mode_hydrates_on_demand() {
             pinned: Vec::new(),
             dehydrated: Vec::new(),
             hydrated: Vec::new(),
+            progress: Vec::new(),
         };
 
         let report = sync
@@ -436,6 +441,7 @@ fn make_cache_host(
         pinned,
         dehydrated: Vec::new(),
         hydrated: Vec::new(),
+        progress: Vec::new(),
     }
 }
 
@@ -690,6 +696,134 @@ fn loopback_placeholder_conflict_without_local_content_adopts_remote() {
     // A 保留自己的版本，也不用留副本（B 的版本没内容）。
     assert_eq!(files(&a.root), vec!["c.txt".to_owned()]);
     assert_eq!(read(&a.root, "c.txt"), "AAA");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------- 水合心跳
+
+#[test]
+fn loopback_fetch_heartbeat_while_waiting_for_slow_block() {
+    use prost::Message;
+    use sha2::{Digest, Sha256};
+    use stc_protocol::messages::{
+        BlockInfo, Close, ClusterConfig, ErrorCode, FileInfoType, Folder, FolderType, Index,
+        MessageType, Request, Response,
+    };
+
+    let base = temp_base("fetch-heartbeat");
+    let b = make_side(&base, "b");
+    let fake = DeviceIdentity::generate().unwrap();
+    let fake_id = fake.device_id();
+
+    let data = b"a block that takes a while to arrive".to_vec();
+    let len = data.len() as i64;
+    let file = FileInfo {
+        name: "slow.txt".to_owned(),
+        size: len,
+        modified_s: 1_700_000_000,
+        modified_by: 1,
+        sequence: 1,
+        blocks: vec![BlockInfo {
+            hash: Sha256::digest(&data).to_vec(),
+            offset: 0,
+            size: i32::try_from(data.len()).unwrap(),
+        }],
+        r#type: FileInfoType::File as i32,
+        block_size: i32::try_from(data.len()).unwrap(),
+        no_permissions: true,
+        ..Default::default()
+    };
+    let index = Index {
+        folder: FOLDER.to_owned(),
+        files: vec![file],
+        last_sequence: 1,
+    };
+    let cluster = ClusterConfig {
+        folders: vec![Folder {
+            id: FOLDER.to_owned(),
+            label: "slow".to_owned(),
+            r#type: FolderType::SendReceive as i32,
+            ..Default::default()
+        }],
+        secondary: false,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let b_id = b.identity.clone();
+    let slow = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut conn = accept(tcp, &fake, Some(b_id.device_id())).unwrap();
+        let _ = conn.read_cluster_config().unwrap();
+        conn.send_cluster_config(&cluster).unwrap();
+        conn.write_frame(MessageType::Index, &index.encode_to_vec())
+            .unwrap();
+        let request = loop {
+            let frame = conn.read_frame().unwrap();
+            if frame.message_type == MessageType::Request {
+                break Request::decode(frame.payload.as_slice()).unwrap();
+            }
+        };
+        // 模拟一个很慢的块：700ms 后才把 Response 给回来。
+        thread::sleep(Duration::from_millis(700));
+        let response = Response {
+            id: request.id,
+            data,
+            code: ErrorCode::NoError as i32,
+        };
+        conn.write_frame(MessageType::Response, &response.encode_to_vec())
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        conn.write_frame(
+            MessageType::Close,
+            &Close {
+                reason: "slow peer done".to_owned(),
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let conn = connect(&addr, &b.identity, Some(fake_id)).unwrap();
+    let store = IndexStore::open(&b.dir.join("index.db")).unwrap();
+    let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &b.root, b.identity.device_id());
+    sync.enable_placeholder_mode();
+    sync.set_fetch_heartbeat_interval(Duration::from_millis(100));
+    let mut host = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([fetch_job("slow.txt", len)]),
+        Vec::new(),
+    );
+
+    let report = sync
+        .run_mount(
+            &mut host,
+            Duration::from_millis(200),
+            Some(Duration::from_secs(3)),
+        )
+        .unwrap();
+    slow.join().unwrap();
+
+    assert_eq!(report.hydrations, 1);
+    assert_eq!(host.transferred.len(), 1);
+    assert_eq!(host.transferred[0].2, b"a block that takes a while to arrive");
+    assert_eq!(host.failed, 0);
+
+    // 等块期间（700ms）done 一直是 0；按 100ms 心跳应该补报过至少一次。
+    let heartbeats = host
+        .progress
+        .iter()
+        .filter(|(name, total, done)| name == "slow.txt" && *total == len && *done == 0)
+        .count();
+    assert!(
+        heartbeats >= 1,
+        "等慢块时应该补报进度（重置 60 秒 FETCH_DATA 超时）：{:?}",
+        host.progress
+    );
+    let last = host.progress.last().expect("水合完成要有一次最终进度");
+    assert_eq!((last.1, last.2), (len, len));
 
     let _ = fs::remove_dir_all(&base);
 }
