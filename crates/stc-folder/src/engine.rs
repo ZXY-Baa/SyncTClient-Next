@@ -81,6 +81,11 @@ pub trait PlaceholderHost {
         Err("这个宿主不支持主动水合".to_owned())
     }
 
+    /// 把文件重新设成「始终保留」（换版本前是 pinned 的，建好新占位符后恢复）。
+    fn set_pinned(&mut self, _name: &str) -> Result<(), String> {
+        Err("这个宿主不支持设置固定".to_owned())
+    }
+
     /// 文件系统 watcher 攒到的变化（属性 / 名字 / 大小 / mtime）？没有宿主就看不了。
     fn take_fs_dirty(&mut self) -> bool {
         false
@@ -135,6 +140,12 @@ pub struct FolderSync {
     /// 用户点了「释放空间」（UNPINNED）还没成功脱水的文件 —— 重试要记住，
     /// 不能只靠 watcher 那一轮的 dirty 标志（那次可能因为「文件在用」失败）。
     user_release_pending: HashSet<String>,
+    /// 占位符重试队列（换版本时旧文件删不掉 → 过 2 秒再试）。
+    placeholder_retry: Vec<(FileInfo, Instant)>,
+    /// 正在换版本的条目：这期间磁盘上暂时没它，别当成本地删除。
+    replace_in_flight: HashSet<String>,
+    /// 换版本前是「始终保留」的：新占位符建好后把 pin 恢复。
+    replace_restore_pin: HashSet<String>,
 }
 
 impl FolderSync {
@@ -169,6 +180,9 @@ impl FolderSync {
             evict_retry: HashMap::new(),
             pin_hydrate_requested: HashSet::new(),
             user_release_pending: HashSet::new(),
+            placeholder_retry: Vec::new(),
+            replace_in_flight: HashSet::new(),
+            replace_restore_pin: HashSet::new(),
         }
     }
 
@@ -335,6 +349,7 @@ impl FolderSync {
                 self.serve_fetch(&job, host)?;
             }
             self.apply_dehydrated(host)?;
+            self.drain_placeholders(host)?;
 
             // 文件系统 watcher 攒到的变化（属性 / 名字 / 大小 / mtime）才扫盘；
             // 每 5 秒兜底扫一次，防漏事件。
@@ -352,7 +367,6 @@ impl FolderSync {
                     if self.closing {
                         break;
                     }
-                    self.drain_placeholders(host)?;
                 }
                 Err(TransportError::Io(e))
                     if matches!(
@@ -395,10 +409,61 @@ impl FolderSync {
     /// 把对端索引里「要但还没有」的条目交给 host 建占位符，建完记进本地索引
     /// （序号 0：不是我们通告的，只是记着「这里已经有一个占位符了」）。
     fn drain_placeholders(&mut self, host: &mut dyn PlaceholderHost) -> Result<(), FolderError> {
+        // 到点的重试回到队列。
+        if !self.placeholder_retry.is_empty() {
+            let now = Instant::now();
+            let mut i = 0;
+            while i < self.placeholder_retry.len() {
+                if self.placeholder_retry[i].1 <= now {
+                    let (file, _) = self.placeholder_retry.remove(i);
+                    self.placeholder_queue.push_back(file);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
         while let Some(file) = self.placeholder_queue.pop_front() {
             if matches!(self.decide(&file)?, Decision::Nothing) {
+                self.replace_in_flight.remove(&file.name);
                 continue;
             }
+
+            // 本地已有同名条目（旧版本的占位符，或者已水合的旧内容）：
+            // 对端给了更新的版本 → 先删旧的，再按新版本重建占位符。
+            // （CfUpdatePlaceholder 也能改元数据，但 DEHYDRATE 要求不是 pinned、
+            //   要 in-sync、还要独占句柄 —— 删了重建更省事，pinned 的记下来恢复。）
+            if let Some(local) = self.store.local(&file.name)? {
+                if !local.deleted {
+                    self.replace_in_flight.insert(file.name.clone());
+                    let path = self.local_path(&file.name)?;
+                    let was_pinned = host.is_pinned(&file.name);
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {
+                            println!(
+                                "[更新] {}：对端有新版本（{} → {} 字节），换占位符",
+                                file.name, local.size, file.size
+                            );
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            println!("[更新] {}：旧文件删不掉（{e}），2 秒后再试", file.name);
+                            self.placeholder_retry
+                                .push((file.clone(), Instant::now() + Duration::from_secs(2)));
+                            continue;
+                        }
+                    }
+                    // 旧内容的账清掉
+                    self.hydrated.remove(&file.name);
+                    self.pin_hydrate_requested.remove(&file.name);
+                    self.user_release_pending.remove(&file.name);
+                    self.evict_retry.remove(&file.name);
+                    if was_pinned {
+                        self.replace_restore_pin.insert(file.name.clone());
+                    }
+                }
+            }
+
             match host.create_placeholder(&file) {
                 Ok(()) => {
                     let path = self.local_path(&file.name)?;
@@ -411,14 +476,27 @@ impl FolderSync {
                     local.modified_ns = modified_ns;
                     self.store.put_local(&local)?;
                     self.report.placeholders += 1;
+                    self.replace_in_flight.remove(&file.name);
                     println!("[占位符] {}", file.name);
+
+                    // 换版本前是「始终保留」的：恢复 pin → hydrate_pinned 会拉新内容。
+                    if self.replace_restore_pin.remove(&file.name) {
+                        match host.set_pinned(&file.name) {
+                            Ok(()) => println!("[更新] {}：恢复「始终保留」", file.name),
+                            Err(e) => println!("[更新] {}：恢复 pin 失败：{e}", file.name),
+                        }
+                    }
                 }
-                Err(e) => println!("[占位符失败] {}：{e}", file.name),
+                Err(e) => {
+                    println!("[占位符失败] {}：{e}，2 秒后再试", file.name);
+                    self.replace_in_flight.insert(file.name.clone());
+                    self.placeholder_retry
+                        .push((file.clone(), Instant::now() + Duration::from_secs(2)));
+                }
             }
         }
         Ok(())
     }
-
     /// 处理一条水合请求：把覆盖要的区间的块向对端要回来，逐块校验后交给 host。
     fn serve_fetch(
         &mut self,
@@ -1134,7 +1212,12 @@ impl FolderSync {
 
     /// 读超时的时候看一眼本地有没有新变化，有就发 IndexUpdate。
     fn tick(&mut self) -> Result<(), FolderError> {
-        let changed = scan::scan(&self.root, &self.store, self.own)?;
+        let changed = scan::scan_with_skip(
+            &self.root,
+            &self.store,
+            self.own,
+            &self.replace_in_flight,
+        )?;
         if changed.is_empty() {
             return Ok(());
         }

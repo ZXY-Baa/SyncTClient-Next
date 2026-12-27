@@ -706,3 +706,8 @@ pub fn hydrate_placeholder(path: &Path) -> Result<(), String> {
     unsafe { CfHydratePlaceholder(handle, 0, -1, CF_HYDRATE_FLAG_NONE, None) }
         .map_err(|e| format!("CfHydratePlaceholder：{e}"))
 }
+
+/// 设成「始终保留」（PINNED）。
+pub fn pin(path: &Path) -> Result<(), String> {
+    set_pin_state(path, CF_PIN_STATE_PINNED)
+}

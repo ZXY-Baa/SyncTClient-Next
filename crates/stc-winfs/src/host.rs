@@ -125,6 +125,10 @@ impl PlaceholderHost for CfHost {
         self.watcher.as_ref().is_some_and(FsWatcher::take_dirty)
     }
 
+    fn set_pinned(&mut self, name: &str) -> Result<(), String> {
+        cfapi::pin(&self.path_of(name))
+    }
+
     fn hydrate(&mut self, name: &str) -> Result<(), String> {
         // 不能在引擎线程里同步调：CfHydratePlaceholder 会等 FETCH_DATA，而那个
         // 回调要由引擎线程处理 —— 自己把自己锁死。丢到单独线程去调。

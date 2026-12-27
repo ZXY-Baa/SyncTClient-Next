@@ -15,6 +15,17 @@ use crate::store::IndexStore;
 
 /// 扫描 `root`，把变化写进 `store`，返回变了的东西（按序号升序）。
 pub fn scan(root: &Path, store: &IndexStore, own: DeviceId) -> Result<Vec<FileInfo>, FolderError> {
+    scan_with_skip(root, store, own, &HashSet::new())
+}
+
+/// 同 `scan`；但 `skip_deletion` 里的名字即使磁盘上不在也不算删除
+/// （换版本时「删旧占位符 → 建新占位符」中间那个窗口）。
+pub fn scan_with_skip(
+    root: &Path,
+    store: &IndexStore,
+    own: DeviceId,
+    skip_deletion: &HashSet<String>,
+) -> Result<Vec<FileInfo>, FolderError> {
     let mut changed = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -108,7 +119,7 @@ pub fn scan(root: &Path, store: &IndexStore, own: DeviceId) -> Result<Vec<FileIn
 
     // 本地删掉的文件（索引里有、磁盘上没有了）
     for known in store.all_local()? {
-        if known.deleted || seen.contains(&known.name) {
+        if known.deleted || seen.contains(&known.name) || skip_deletion.contains(&known.name) {
             continue;
         }
 
