@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use stc_folder::engine::{FetchJob, FolderSync, PlaceholderHost};
+use stc_folder::engine::{FetchJob, FolderSync, PlaceholderHost, SyncReport};
 use stc_folder::store::IndexStore;
 use stc_identity::DeviceIdentity;
 use stc_protocol::messages::FileInfo;
@@ -289,8 +289,17 @@ impl PlaceholderHost for FakeHost {
     }
 }
 
-/// 让 B 以占位符模式跟 A 同步一轮；返回 B 的宿主（可查看它建了哪些占位符）。
-fn placeholder_round(a: &Side, b: &Side, mut host: FakeHost) -> FakeHost {
+/// 让 B 以占位符模式跟 A 同步一轮；返回 B 的引擎、宿主和报告。
+/// `setup` 可以在开始同步前改 B 的配置（例如缓存上限）。
+fn placeholder_round_with<F>(
+    a: &Side,
+    b: &Side,
+    mut host: FakeHost,
+    setup: F,
+) -> (FolderSync, FakeHost, SyncReport)
+where
+    F: FnOnce(&mut FolderSync) + Send + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
 
@@ -305,13 +314,15 @@ fn placeholder_round(a: &Side, b: &Side, mut host: FakeHost) -> FakeHost {
         let store = IndexStore::open(&b_dir.join("index.db")).unwrap();
         let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &b_root, b_id.device_id());
         sync.enable_placeholder_mode();
-        sync.run_mount(
-            &mut host,
-            Duration::from_millis(200),
-            Some(Duration::from_secs(SECONDS)),
-        )
-        .unwrap();
-        host
+        setup(&mut sync);
+        let report = sync
+            .run_mount(
+                &mut host,
+                Duration::from_millis(200),
+                Some(Duration::from_secs(SECONDS)),
+            )
+            .unwrap();
+        (sync, host, report)
     });
 
     let conn = connect(&addr, &a.identity, Some(b.identity.device_id())).unwrap();
@@ -322,15 +333,24 @@ fn placeholder_round(a: &Side, b: &Side, mut host: FakeHost) -> FakeHost {
     handle.join().unwrap()
 }
 
-fn fetch_job(name: &str, size: i64) -> FetchJob {
+/// 让 B 以占位符模式跟 A 同步一轮；返回 B 的宿主（可查看它建了哪些占位符）。
+fn placeholder_round(a: &Side, b: &Side, host: FakeHost) -> FakeHost {
+    placeholder_round_with(a, b, host, |_| {}).1
+}
+
+fn fetch_range_job(name: &str, offset: i64, length: i64, file_size: i64) -> FetchJob {
     FetchJob {
         name: name.to_owned(),
-        offset: 0,
-        length: size,
-        file_size: size,
+        offset,
+        length,
+        file_size,
         transfer_key: 1,
         connection_key: 7,
     }
+}
+
+fn fetch_job(name: &str, size: i64) -> FetchJob {
+    fetch_range_job(name, 0, size, size)
 }
 
 #[test]
@@ -824,6 +844,152 @@ fn loopback_fetch_heartbeat_while_waiting_for_slow_block() {
     );
     let last = host.progress.last().expect("水合完成要有一次最终进度");
     assert_eq!((last.1, last.2), (len, len));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------- 部分水合
+
+#[test]
+fn loopback_partial_fetch_counts_delivered_block_bytes_only() {
+    let base = temp_base("partial-bytes");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(a.root.join("big.bin"), &big).unwrap();
+
+    // 只请求 [0,4096)：块是 128 KiB，引擎实际会把整个第一块交给 Windows。
+    let host = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([fetch_range_job("big.bin", 0, 4096, 300_000)]),
+        Vec::new(),
+    );
+    let (sync, host, report) = placeholder_round_with(&a, &b, host, |_| {});
+    assert_eq!(report.hydrations, 1);
+    assert_eq!(report.placeholders, 1);
+    assert_eq!(host.failed, 0);
+    assert_eq!(host.transferred.len(), 1);
+    assert_eq!(host.transferred[0].2.len(), 131_072);
+
+    // 只算实际交付的块（128 KiB），不能按整文件 300000 记。
+    assert_eq!(sync.hydrated_bytes(), 131_072);
+    assert!(!sync.is_fully_hydrated("big.bin"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_partial_fetches_covering_the_whole_file_become_complete() {
+    let base = temp_base("partial-complete");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(a.root.join("big.bin"), &big).unwrap();
+
+    // 第一次只拿第一块；第二次请求余下部分（会重传第一块）。两段并起来覆盖全文件。
+    let host = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([
+            fetch_range_job("big.bin", 0, 4096, 300_000),
+            fetch_range_job("big.bin", 4096, 295_904, 300_000),
+        ]),
+        Vec::new(),
+    );
+    let (sync, host, report) = placeholder_round_with(&a, &b, host, |_| {});
+    assert_eq!(report.hydrations, 2);
+    assert_eq!(host.failed, 0);
+    assert_eq!(
+        host.transferred.len(),
+        4,
+        "第一段 1 块，第二段 3 块（含重复的第一块）"
+    );
+    assert_eq!(sync.hydrated_bytes(), 300_000);
+    assert!(sync.is_fully_hydrated("big.bin"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_partial_fetch_cache_limit_uses_delivered_bytes() {
+    let base = temp_base("partial-cache");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(a.root.join("big.bin"), &big).unwrap();
+
+    let host = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([fetch_range_job("big.bin", 0, 4096, 300_000)]),
+        Vec::new(),
+    );
+    // 实际只交付 128 KiB；上限 200000 能装下，不该按整文件 300000 误驱逐。
+    let (sync, host, report) =
+        placeholder_round_with(&a, &b, host, |s| s.set_cache_limit(200_000));
+    assert_eq!(sync.hydrated_bytes(), 131_072);
+    assert_eq!(report.evicted, 0);
+    assert!(
+        host.dehydrated.is_empty(),
+        "部分水合 128 KiB 未超上限，不该驱逐：{:?}",
+        host.dehydrated
+    );
+    assert!(!sync.is_fully_hydrated("big.bin"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_partial_fetch_can_be_evicted_when_over_limit() {
+    let base = temp_base("partial-evict");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(a.root.join("big.bin"), &big).unwrap();
+
+    let host = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([fetch_range_job("big.bin", 0, 4096, 300_000)]),
+        Vec::new(),
+    );
+    // 上限 100000，小于已交付的 128 KiB → 这部分也得驱逐。
+    let (sync, host, report) =
+        placeholder_round_with(&a, &b, host, |s| s.set_cache_limit(100_000));
+    assert_eq!(report.evicted, 1);
+    assert_eq!(host.dehydrated, vec!["big.bin".to_owned()]);
+    assert_eq!(sync.hydrated_bytes(), 0);
+    assert!(!sync.is_fully_hydrated("big.bin"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_remote_delete_forgets_hydration_ledger() {
+    let base = temp_base("delete-ledger");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    // 第一轮：A 发 c.txt，B 占位符水合（4 B）。
+    fs::write(a.root.join("c.txt"), "base").unwrap();
+    let host = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([fetch_job("c.txt", 4)]),
+        Vec::new(),
+    );
+    let _ = placeholder_round_with(&a, &b, host, |_| {});
+    assert_eq!(read(&b.root, "c.txt"), "base");
+
+    // A 删掉它；B 重启时按属性重建账本（c.txt 已完整水合），然后收到删除。
+    fs::remove_file(a.root.join("c.txt")).unwrap();
+    let mut host2 = make_cache_host(b.root.clone(), VecDeque::new(), Vec::new());
+    host2.hydrated.push("c.txt".to_owned());
+    let (sync, host2, _) = placeholder_round_with(&a, &b, host2, |_| {});
+    assert_eq!(host2.failed, 0);
+    assert!(!b.root.join("c.txt").exists());
+    assert_eq!(sync.hydrated_bytes(), 0, "远端删除后水合账本要清掉");
+    assert!(!sync.is_fully_hydrated("c.txt"));
 
     let _ = fs::remove_dir_all(&base);
 }

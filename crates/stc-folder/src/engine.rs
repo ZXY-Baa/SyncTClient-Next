@@ -113,6 +113,74 @@ pub struct SyncReport {
     pub evicted: usize,
 }
 
+/// 一个文件的水合账本：已经拿到哪些区间、最近一次水合活动在什么时候。
+///
+/// Windows 可以对同一个文件分多次、重叠地发 `FETCH_DATA`。只传了文件的一段时
+/// 不能算「整个文件已水合」；缓存上限也要按实际拿到的字节算，不能按文件大小算。
+#[derive(Debug, Clone)]
+struct HydratedFile {
+    /// 最近一次水合活动的时间（unix 毫秒）；驱逐按它排队（最久没活动的先）。
+    at: i64,
+    /// 账本对应的文件大小（字节）。
+    size: i64,
+    /// 已水合的区间 `[start, end)`，按起点排序、互不重叠。
+    ranges: Vec<(i64, i64)>,
+}
+
+impl HydratedFile {
+    fn empty(size: i64, at: i64) -> Self {
+        Self {
+            at,
+            size: size.max(0),
+            ranges: Vec::new(),
+        }
+    }
+
+    fn full(size: i64, at: i64) -> Self {
+        let mut file = Self::empty(size, at);
+        if file.size > 0 {
+            file.ranges.push((0, file.size));
+        }
+        file
+    }
+
+    /// 记下刚交付的区间（裁剪到文件范围，合并重叠/相邻区间）。
+    fn add(&mut self, start: i64, end: i64) {
+        let start = start.clamp(0, self.size);
+        let end = end.clamp(0, self.size);
+        if end <= start {
+            return;
+        }
+        self.ranges.push((start, end));
+        self.ranges.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(self.ranges.len());
+        for (s, e) in self.ranges.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        self.ranges = merged;
+    }
+
+    /// 实际在盘上的字节数（区间并集）。
+    fn bytes(&self) -> i64 {
+        self.ranges.iter().map(|(start, end)| end - start).sum()
+    }
+
+    /// 区间是否覆盖整个文件（空文件算完整）。
+    fn is_complete(&self) -> bool {
+        self.size <= 0
+            || self
+                .ranges
+                .iter()
+                .any(|&(start, end)| start <= 0 && end >= self.size)
+    }
+}
+
 /// 一个文件夹的同步状态。
 pub struct FolderSync {
     conn: Connection,
@@ -134,8 +202,8 @@ pub struct FolderSync {
     /// 等块时多久补报一次进度。Windows 的 FETCH_DATA 回调 60 秒收不到任何进度
     /// 就会失败；等一个慢块时不能一直不吭声。
     fetch_heartbeat: Duration,
-    /// 已水合的缓存账本：name → (水合时间 unix 秒, 字节数)。
-    hydrated: HashMap<String, (i64, i64)>,
+    /// 已水合的缓存账本：name → 已拿到的区间。
+    hydrated: HashMap<String, HydratedFile>,
     /// 驱逐失败/暂不能驱逐的文件，到这个时刻之前不再试。
     evict_retry: HashMap<String, Instant>,
     /// 已经为「始终保留」发过水合请求的文件（别每轮重复发）。
@@ -201,10 +269,18 @@ impl FolderSync {
         self.fetch_heartbeat = interval;
     }
 
-    /// 现在缓存里有多少已水合的字节。
+    /// 现在缓存里有多少已水合的字节（按实际区间算；部分水合只算拿到的那一段）。
     #[must_use]
     pub fn hydrated_bytes(&self) -> i64 {
-        self.hydrated.values().map(|(_, bytes)| *bytes).sum()
+        self.hydrated.values().map(HydratedFile::bytes).sum()
+    }
+
+    /// 这个文件当前是否完整水合（占位符模式下：全部区间都拿到了）。
+    #[must_use]
+    pub fn is_fully_hydrated(&self, name: &str) -> bool {
+        self.hydrated
+            .get(name)
+            .is_some_and(HydratedFile::is_complete)
     }
 
     /// 打开占位符模式（Windows Cloud Files）：对端的更新不拉正文，只建占位符，
@@ -463,11 +539,8 @@ impl FolderSync {
                             continue;
                         }
                     }
-                    // 旧内容的账清掉
-                    self.hydrated.remove(&file.name);
-                    self.pin_hydrate_requested.remove(&file.name);
-                    self.user_release_pending.remove(&file.name);
-                    self.evict_retry.remove(&file.name);
+                      // 旧内容的账清掉
+                      self.forget_hydration(&file.name);
                     if was_pinned {
                         self.replace_restore_pin.insert(file.name.clone());
                     }
@@ -533,6 +606,8 @@ impl FolderSync {
         println!("[水合] {} [{start}..{end})", job.name);
         let total = end - start;
         let mut done: i64 = 0;
+        // 本次实际交给 Windows 的字节区间（整块交付，可能比请求的区间大）。
+        let mut delivered: Vec<(i64, i64)> = Vec::new();
         // Windows 的 FETCH_DATA 回调 60 秒收不到任何进度会失败。等慢块时读超时
         // （200ms）会不停回来，就在 wait_response 的 idle 回调里按 fetch_heartbeat
         // 补报当前进度（done 可能一直没变）；每块完成后的进度上报照旧。
@@ -545,6 +620,7 @@ impl FolderSync {
                 continue;
             }
             if host.is_cancelled(job) {
+                self.record_hydration(&job.name, file_size, &delivered);
                 println!("[水合] {}：取消了", job.name);
                 return Ok(());
             }
@@ -575,6 +651,7 @@ impl FolderSync {
                 Err(e) => {
                     println!("[水合] {}：取块失败 {e}", job.name);
                     host.fail(job, start, total);
+                    self.record_hydration(&job.name, file_size, &delivered);
                     return Ok(());
                 }
             };
@@ -583,24 +660,70 @@ impl FolderSync {
             if data.len() != block.size as usize || digest.as_slice() != block.hash.as_slice() {
                 println!("[水合] {}：块 {position} 校验不过", job.name);
                 host.fail(job, start, total);
+                self.record_hydration(&job.name, file_size, &delivered);
                 return Ok(());
             }
 
             host.transfer(job, block.offset, &data);
+            delivered.push((
+                block.offset.max(0),
+                (block.offset + data.len() as i64).min(file_size),
+            ));
             done = (done + data.len() as i64).min(total);
             host.progress(job, total, done);
             last_report = Instant::now();
         }
 
-        println!("[水合] {} 完成（{done}/{total} B）", job.name);
-        if done >= total {
-            self.hydrated
-                .insert(job.name.clone(), (now_millis(), file_size));
+        let complete = self.record_hydration(&job.name, file_size, &delivered);
+        let have = self.hydrated.get(&job.name).map_or(0, HydratedFile::bytes);
+        if done >= total && complete {
+            println!("[水合] {} 完成（{done}/{total} B）", job.name);
             self.pin_hydrate_requested.remove(&job.name);
             self.user_release_pending.remove(&job.name);
             host.clear_unpinned(&job.name);
+        } else if done >= total {
+            println!(
+                "[水合] {} 本次区间完成（{done}/{total} B），文件仍部分水合（{have}/{file_size} B）",
+                job.name
+            );
+        } else {
+            println!(
+                "[水合] {} 本次交付 {done}/{total} B，文件仍部分水合（{have}/{file_size} B）",
+                job.name
+            );
         }
         Ok(())
+    }
+
+    /// 把本次实际交付的区间记进水合账本；返回文件是否已经完整水合。
+    fn record_hydration(&mut self, name: &str, file_size: i64, delivered: &[(i64, i64)]) -> bool {
+        let now = now_millis();
+        let file_size = file_size.max(0);
+        let entry = self
+            .hydrated
+            .entry(name.to_owned())
+            .or_insert_with(|| HydratedFile::empty(file_size, now));
+        if entry.size != file_size {
+            *entry = HydratedFile::empty(file_size, now);
+        }
+        entry.at = now;
+        for &(start, end) in delivered {
+            entry.add(start, end);
+        }
+        let complete = entry.is_complete();
+        let empty = entry.bytes() == 0 && !complete;
+        if empty {
+            self.hydrated.remove(name);
+        }
+        complete
+    }
+
+    /// 文件删掉 / 换版本：把它从水合账本以及水合相关的请求、重试记录里清掉。
+    fn forget_hydration(&mut self, name: &str) {
+        self.hydrated.remove(name);
+        self.evict_retry.remove(name);
+        self.pin_hydrate_requested.remove(name);
+        self.user_release_pending.remove(name);
     }
 
     /// 「始终保留在此设备上」点了之后：PINNED 的占位符要把内容拉下来。
@@ -631,9 +754,12 @@ impl FolderSync {
     // ------------------------------------------------------------ 缓存 / 释放
 
     /// 启动对账：清掉上次崩溃留下的临时文件，按磁盘上的实际属性重建缓存账本。
+    ///
+    /// 只恢复完整水合的文件；部分水合的区间账本目前只在本次进程内有效。
     fn reconcile_startup(&mut self, host: &dyn PlaceholderHost) {
         self.cleanup_temp_files();
-        let mut hydrated: HashMap<String, (i64, i64)> = HashMap::new();
+        let now = now_millis();
+        let mut hydrated: HashMap<String, HydratedFile> = HashMap::new();
         match self.store.all_local() {
             Ok(entries) => {
                 for file in entries {
@@ -641,7 +767,10 @@ impl FolderSync {
                         continue;
                     }
                     if host.is_hydrated(&file.name) {
-                        hydrated.insert(file.name.clone(), (now_millis(), file.size.max(0)));
+                        hydrated.insert(
+                            file.name.clone(),
+                            HydratedFile::full(file.size.max(0), now),
+                        );
                     }
                 }
             }
@@ -694,7 +823,7 @@ impl FolderSync {
         let mut candidates: Vec<(String, i64)> = self
             .hydrated
             .iter()
-            .map(|(name, (at, _))| (name.clone(), *at))
+            .map(|(name, entry)| (name.clone(), entry.at))
             .collect();
         candidates.sort_by_key(|(_, at)| *at);
 
@@ -728,8 +857,8 @@ impl FolderSync {
             }
             match host.dehydrate(&name) {
                 Ok(()) => {
-                    if let Some((_, bytes)) = self.hydrated.remove(&name) {
-                        used -= bytes;
+                    if let Some(entry) = self.hydrated.remove(&name) {
+                        used -= entry.bytes();
                     }
                     self.evict_retry.remove(&name);
                     self.user_release_pending.remove(&name);
@@ -869,10 +998,11 @@ impl FolderSync {
             return Ok(());
         };
 
-        // 占位符模式下，本地这一版有没有内容？hydrated 里没有 = 只是个占位符。
+        // 占位符模式下，本地这一版有没有完整内容？部分水合也不算 —— 只拿到一段时
+        // 不能把它当成本地版本另存（复制半截文件；读缺失区间还会触发水合回调）。
         // 占位符不能 std::fs::copy（读它会触发水合 → 回调要引擎线程处理 → 卡死），
-        // 也没有内容可保留 → 直接采用对端版本（入占位符队列 → 换占位符）。
-        let local_has_content = !self.placeholder || self.hydrated.contains_key(&file.name);
+        // 也没有完整内容可保留 → 直接采用对端版本（入占位符队列 → 换占位符）。
+        let local_has_content = !self.placeholder || self.is_fully_hydrated(&file.name);
 
         if local_has_content && wins_conflict(&local, file) {
             println!(
@@ -928,6 +1058,7 @@ impl FolderSync {
         let mut record = file.clone();
         record.sequence = 0;
         self.store.put_local(&record)?;
+        self.forget_hydration(&file.name);
         Ok(())
     }
 
@@ -1059,6 +1190,7 @@ impl FolderSync {
         let mut record = file.clone();
         record.sequence = 0;
         self.store.put_local(&record)?;
+        self.forget_hydration(&file.name);
         Ok(())
     }
 
@@ -1262,6 +1394,11 @@ impl FolderSync {
         if changed.is_empty() {
             return Ok(());
         }
+        for file in &changed {
+            if file.deleted {
+                self.forget_hydration(&file.name);
+            }
+        }
         let last = changed.last().map_or(self.last_sent, |f| f.sequence);
         let update = IndexUpdate {
             folder: self.folder_id.clone(),
@@ -1364,4 +1501,43 @@ fn now_millis() -> i64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HydratedFile;
+
+    #[test]
+    fn hydrated_file_merges_overlapping_and_adjacent_ranges() {
+        let mut file = HydratedFile::empty(1000, 1);
+        file.add(300, 500);
+        file.add(100, 300);
+        file.add(450, 700);
+        assert_eq!(file.ranges, vec![(100, 700)]);
+        assert_eq!(file.bytes(), 600);
+        assert!(!file.is_complete());
+
+        file.add(0, 100);
+        file.add(700, 1000);
+        assert!(file.is_complete());
+        assert_eq!(file.bytes(), 1000);
+    }
+
+    #[test]
+    fn hydrated_file_clamps_and_ignores_empty_ranges() {
+        let mut file = HydratedFile::empty(100, 1);
+        file.add(-50, 20);
+        file.add(80, 200);
+        file.add(30, 30);
+        assert_eq!(file.ranges, vec![(0, 20), (80, 100)]);
+        assert_eq!(file.bytes(), 40);
+        assert!(!file.is_complete());
+    }
+
+    #[test]
+    fn empty_file_is_complete_with_zero_bytes() {
+        let file = HydratedFile::full(0, 1);
+        assert!(file.is_complete());
+        assert_eq!(file.bytes(), 0);
+    }
 }
