@@ -835,35 +835,43 @@ impl FolderSync {
 
     /// 并发版本（两边同时改了）：跟 Syncthing 一样——
     /// 修改时间较新的赢（相同再按版本向量比）。
-    /// 赢的一方把自己的向量和对方合并后通告；输的一方把本地文件复制成
-    /// 冲突副本，接受赢的版本。
+    /// 赢的一方保留自己的版本（扫描时已经通告过）；输的一方把本地文件复制成
+    /// 冲突副本，直接采用赢的版本（不合并版本向量）。
+    ///
+    /// 为什么赢家不能合并两边向量再通告：合并后的向量对输家来说是"严格更新"，
+    /// 输家只会当普通新版本覆盖，不会把自己的版本留成冲突副本。Syncthing 的
+    /// 冲突测试要求双方同时编辑后每边各有一个同名冲突副本，就靠这个顺序。
     fn resolve_conflict(&mut self, file: &FileInfo) -> Result<(), FolderError> {
         let Some(local) = self.store.local(&file.name)? else {
             self.enqueue(file.clone());
             return Ok(());
         };
 
-        if wins_conflict(&local, file) {
-            let merged = merge_versions(local.version.as_ref(), file.version.as_ref());
-            let mut updated = local.clone();
-            updated.version = Some(merged);
-            updated.sequence = self.store.next_sequence()?;
-            self.store.put_local(&updated)?;
+        // 占位符模式下，本地这一版有没有内容？hydrated 里没有 = 只是个占位符。
+        // 占位符不能 std::fs::copy（读它会触发水合 → 回调要引擎线程处理 → 卡死），
+        // 也没有内容可保留 → 直接采用对端版本（入占位符队列 → 换占位符）。
+        let local_has_content = !self.placeholder || self.hydrated.contains_key(&file.name);
+
+        if local_has_content && wins_conflict(&local, file) {
             println!(
-                "[冲突] {}：本地版本胜出（修改时间更新），合并版本向量并通告",
+                "[冲突] {}：本地版本胜出（修改时间更新），保留本地版本（对端会把它那份留成冲突副本）",
                 file.name
             );
-            self.announce(vec![updated])?;
         } else {
-            match self.make_conflict_copy(&file.name) {
-                Ok(Some(copy)) => println!("[冲突] {}：本地版本复制成 {copy}", file.name),
-                Ok(None) => println!("[冲突] {}：本地没有内容", file.name),
-                Err(e) => println!("[冲突] {}：副本写不出来（{e}）", file.name),
+            if local_has_content {
+                match self.make_conflict_copy(&file.name) {
+                    Ok(Some(copy)) => println!("[冲突] {}：本地版本复制成 {copy}", file.name),
+                    Ok(None) => println!("[冲突] {}：本地没有内容", file.name),
+                    Err(e) => println!("[冲突] {}：副本写不出来（{e}）", file.name),
+                }
+            } else {
+                println!(
+                    "[冲突] {}：本地只是占位符（没有内容可另存），直接用对端版本",
+                    file.name
+                );
             }
-            let mut incoming = file.clone();
-            incoming.version = Some(merge_versions(local.version.as_ref(), file.version.as_ref()));
             println!("[冲突] {}：采用对端的版本", file.name);
-            self.enqueue(incoming);
+            self.enqueue(file.clone());
         }
         Ok(())
     }

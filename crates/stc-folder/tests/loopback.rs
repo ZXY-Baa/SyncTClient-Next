@@ -146,6 +146,17 @@ fn loopback_conflict_keeps_both_versions() {
     assert!(conflict.contains(&b.identity.device_id().short()));
     assert!(b_files.len() >= 2);
 
+    // 再同步一轮：输家的冲突副本也传到赢家，两边各留一份、不重复复制。
+    sync_once(&a, &b);
+    let a_files = files(&a.root);
+    let b_files = files(&b.root);
+    assert_eq!(a_files, vec![conflict.clone(), "c.txt".to_owned()]);
+    assert_eq!(b_files, vec![conflict.clone(), "c.txt".to_owned()]);
+    assert_eq!(read(&a.root, conflict), "BBB");
+    assert_eq!(read(&b.root, conflict), "BBB");
+    assert_eq!(read(&a.root, "c.txt"), "AAA");
+    assert_eq!(read(&b.root, "c.txt"), "AAA");
+
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -191,6 +202,8 @@ struct FakeHost {
     failed: usize,
     pinned: Vec<String>,
     dehydrated: Vec<String>,
+    /// 测试开始时哪些文件算“已水合”（引擎重启后按它重建缓存账本）。
+    hydrated: Vec<String>,
 }
 
 impl PlaceholderHost for FakeHost {
@@ -231,6 +244,21 @@ impl PlaceholderHost for FakeHost {
 
     fn transfer(&mut self, job: &FetchJob, offset: i64, data: &[u8]) {
         self.transferred.push((job.name.clone(), offset, data.to_vec()));
+        // 把水合出来的字节真的写进文件：冲突测试要在此基础上做本地编辑。
+        // 真实 CFAPI 水合不改 mtime，这里也保住原 mtime（驱逐证明要核对它）。
+        use std::io::{Seek, SeekFrom, Write};
+        let rel: PathBuf = job.name.split('/').collect();
+        let path = self.root.join(rel);
+        let when = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(u64::try_from(offset).unwrap()))
+            .unwrap();
+        file.write_all(data).unwrap();
+        if let Some(when) = when {
+            file.set_modified(when).unwrap();
+        }
     }
 
     fn fail(&mut self, _job: &FetchJob, _offset: i64, _length: i64) {
@@ -247,9 +275,57 @@ impl PlaceholderHost for FakeHost {
         self.pinned.iter().any(|p| p == name)
     }
 
+    fn is_hydrated(&self, name: &str) -> bool {
+        self.hydrated.iter().any(|h| h == name)
+    }
+
     fn dehydrate(&mut self, name: &str) -> Result<(), String> {
         self.dehydrated.push(name.to_owned());
         Ok(())
+    }
+}
+
+/// 让 B 以占位符模式跟 A 同步一轮；返回 B 的宿主（可查看它建了哪些占位符）。
+fn placeholder_round(a: &Side, b: &Side, mut host: FakeHost) -> FakeHost {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let b_id = b.identity.clone();
+    let b_dir = b.dir.clone();
+    let b_root = b.root.clone();
+    let a_id = a.identity.device_id();
+
+    let handle = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let conn = accept(tcp, &b_id, Some(a_id)).unwrap();
+        let store = IndexStore::open(&b_dir.join("index.db")).unwrap();
+        let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &b_root, b_id.device_id());
+        sync.enable_placeholder_mode();
+        sync.run_mount(
+            &mut host,
+            Duration::from_millis(200),
+            Some(Duration::from_secs(SECONDS)),
+        )
+        .unwrap();
+        host
+    });
+
+    let conn = connect(&addr, &a.identity, Some(b.identity.device_id())).unwrap();
+    let store = IndexStore::open(&a.dir.join("index.db")).unwrap();
+    let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &a.root, a.identity.device_id());
+    sync.run(Duration::from_secs(SECONDS)).unwrap();
+
+    handle.join().unwrap()
+}
+
+fn fetch_job(name: &str, size: i64) -> FetchJob {
+    FetchJob {
+        name: name.to_owned(),
+        offset: 0,
+        length: size,
+        file_size: size,
+        transfer_key: 1,
+        connection_key: 7,
     }
 }
 
@@ -305,6 +381,7 @@ fn loopback_placeholder_mode_hydrates_on_demand() {
             failed: 0,
             pinned: Vec::new(),
             dehydrated: Vec::new(),
+            hydrated: Vec::new(),
         };
 
         let report = sync
@@ -358,6 +435,7 @@ fn make_cache_host(
         failed: 0,
         pinned,
         dehydrated: Vec::new(),
+        hydrated: Vec::new(),
     }
 }
 
@@ -432,4 +510,186 @@ fn loopback_pinned_file_is_not_evicted() {
     assert_eq!(report.hydrations, 1);
     assert_eq!(report.evicted, 0, "固定住的不该被驱逐");
     assert!(dehydrated.is_empty());
+}
+
+// ---------------------------------------------------------------- 占位符模式冲突
+
+#[test]
+fn loopback_placeholder_conflict_remote_wins_keeps_both_versions() {
+    let base = temp_base("placeholder-conflict-remote");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    // 基线：A 发 c.txt，B 以占位符接收并水合。
+    fs::write(a.root.join("c.txt"), "base").unwrap();
+    let host = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([fetch_job("c.txt", 4)]),
+        Vec::new(),
+    );
+    let host = placeholder_round(&a, &b, host);
+    assert!(host.created.contains(&"c.txt".to_owned()));
+    assert_eq!(read(&b.root, "c.txt"), "base");
+
+    // 两边离线同时改：A 的版本更新 → A 赢，B 的已水合内容要留成冲突副本。
+    fs::write(a.root.join("c.txt"), "AAA").unwrap();
+    set_mtime(&a.root.join("c.txt"), 1_700_003_600);
+    fs::write(b.root.join("c.txt"), "BBB").unwrap();
+    set_mtime(&b.root.join("c.txt"), 1_700_000_000);
+
+    // B 重启：host 报告 c.txt 已水合，引擎才会把它当“有内容”而留副本。
+    let mut host2 = make_cache_host(b.root.clone(), VecDeque::new(), Vec::new());
+    host2.hydrated.push("c.txt".to_owned());
+    let host2 = placeholder_round(&a, &b, host2);
+
+    // B：原文件名换成 A 的占位符（A 的 “AAA” 是 3 字节），B 的 “BBB” 留在冲突副本里。
+    let b_files = files(&b.root);
+    let b_conflict = b_files
+        .iter()
+        .find(|n| n.contains(".sync-conflict-"))
+        .unwrap_or_else(|| panic!("B 应该保留冲突副本，实际：{b_files:?}"));
+    assert_eq!(read(&b.root, b_conflict), "BBB");
+    assert_eq!(
+        fs::metadata(b.root.join("c.txt")).unwrap().len(),
+        3,
+        "B 的 c.txt 应换成 A 的占位符"
+    );
+    assert!(
+        host2.created.contains(&"c.txt".to_owned()),
+        "换版本要重建占位符：{:?}",
+        host2.created
+    );
+    assert_eq!(read(&a.root, "c.txt"), "AAA");
+
+    // 再同步一轮：B 的冲突副本通告给 A，两边都拿到两个版本。
+    let host3 = make_cache_host(b.root.clone(), VecDeque::new(), Vec::new());
+    let _host3 = placeholder_round(&a, &b, host3);
+    let a_files = files(&a.root);
+    let a_conflict = a_files
+        .iter()
+        .find(|n| n.contains(".sync-conflict-"))
+        .unwrap_or_else(|| panic!("A 应该收到 B 的冲突副本，实际：{a_files:?}"));
+    assert_eq!(read(&a.root, a_conflict), "BBB");
+    assert_eq!(read(&a.root, "c.txt"), "AAA");
+    assert_eq!(
+        a_files
+            .iter()
+            .filter(|n| n.contains(".sync-conflict-"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        files(&b.root)
+            .iter()
+            .filter(|n| n.contains(".sync-conflict-"))
+            .count(),
+        1
+    );
+    assert!(b_conflict.contains(&b.identity.device_id().short()));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_placeholder_conflict_local_wins_keeps_both_versions() {
+    let base = temp_base("placeholder-conflict-local");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    fs::write(a.root.join("c.txt"), "base").unwrap();
+    let host = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([fetch_job("c.txt", 4)]),
+        Vec::new(),
+    );
+    let _host = placeholder_round(&a, &b, host);
+
+    // 两边离线同时改：B（占位符侧，已水合）的 mtime 更新 → B 赢。
+    fs::write(a.root.join("c.txt"), "AAA").unwrap();
+    set_mtime(&a.root.join("c.txt"), 1_700_000_000);
+    fs::write(b.root.join("c.txt"), "BBB").unwrap();
+    set_mtime(&b.root.join("c.txt"), 1_700_003_600);
+
+    let mut host2 = make_cache_host(b.root.clone(), VecDeque::new(), Vec::new());
+    host2.hydrated.push("c.txt".to_owned());
+    let host2 = placeholder_round(&a, &b, host2);
+
+    // B 赢：原文件不动（不换占位符、不另存副本）；A 输，A 的版本留成副本并采用 B 的。
+    assert_eq!(read(&b.root, "c.txt"), "BBB");
+    assert!(
+        !host2.created.contains(&"c.txt".to_owned()),
+        "本地胜出不该换自己的文件：{:?}",
+        host2.created
+    );
+    let a_files = files(&a.root);
+    let a_conflict = a_files
+        .iter()
+        .find(|n| n.contains(".sync-conflict-"))
+        .unwrap_or_else(|| panic!("A 应该保留它输掉的那份，实际：{a_files:?}"));
+    assert_eq!(read(&a.root, a_conflict), "AAA");
+    assert_eq!(read(&a.root, "c.txt"), "BBB");
+    assert!(a_conflict.contains(&a.identity.device_id().short()));
+    assert_eq!(
+        a_files
+            .iter()
+            .filter(|n| n.contains(".sync-conflict-"))
+            .count(),
+        1
+    );
+
+    // B 自己不留副本；它收到的是 A 留的那份 → 建同名占位符（文件名带 A 的设备号）。
+    let b_files = files(&b.root);
+    let b_conflict = b_files
+        .iter()
+        .find(|n| n.contains(".sync-conflict-"))
+        .unwrap_or_else(|| panic!("B 应该收到 A 的冲突副本占位符，实际：{b_files:?}"));
+    assert_eq!(
+        b_files
+            .iter()
+            .filter(|n| n.contains(".sync-conflict-"))
+            .count(),
+        1,
+        "B 只该有 A 那份冲突副本占位符：{b_files:?}"
+    );
+    assert!(b_conflict.contains(&a.identity.device_id().short()));
+    assert_eq!(fs::metadata(b.root.join(b_conflict)).unwrap().len(), 3);
+    assert!(
+        host2.created.contains(b_conflict),
+        "B 没为冲突副本建占位符：{:?}",
+        host2.created
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_placeholder_conflict_without_local_content_adopts_remote() {
+    let base = temp_base("placeholder-conflict-empty");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    // 基线：B 只拿到占位符，没有水合（本地没有内容）。
+    fs::write(a.root.join("c.txt"), "base").unwrap();
+    let host = make_cache_host(b.root.clone(), VecDeque::new(), Vec::new());
+    let host = placeholder_round(&a, &b, host);
+    assert!(host.created.contains(&"c.txt".to_owned()));
+
+    // A 真改了文件；B 只是占位符被摸了 mtime → 版本分叉成并发，但 B 没有内容。
+    fs::write(a.root.join("c.txt"), "AAA").unwrap();
+    set_mtime(&a.root.join("c.txt"), 1_700_003_600);
+    set_mtime(&b.root.join("c.txt"), 1_700_000_000);
+
+    let host2 = make_cache_host(b.root.clone(), VecDeque::new(), Vec::new());
+    let host2 = placeholder_round(&a, &b, host2);
+
+    // B 没内容可留：不造冲突副本（更不能把占位符的零字节当成本地版本），
+    // 直接换成 A 的占位符。
+    assert_eq!(files(&b.root), vec!["c.txt".to_owned()]);
+    assert_eq!(fs::metadata(b.root.join("c.txt")).unwrap().len(), 3);
+    assert!(host2.created.contains(&"c.txt".to_owned()));
+    // A 保留自己的版本，也不用留副本（B 的版本没内容）。
+    assert_eq!(files(&a.root), vec!["c.txt".to_owned()]);
+    assert_eq!(read(&a.root, "c.txt"), "AAA");
+
+    let _ = fs::remove_dir_all(&base);
 }

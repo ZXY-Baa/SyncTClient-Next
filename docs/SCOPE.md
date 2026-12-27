@@ -27,15 +27,14 @@
 - [x] 2. `stc-identity` + `stc-transport`：TLS 1.3（ALPN `bep/1.0`）、Hello、
   ClusterConfig —— 对官方 Syncthing v2.2.0 实测通过
 - [x] 3. `index` + `folder`：双向普通同步 —— SQLite 索引（WAL）、扫描、通告、拉取、原子写、删除、目录条目；
-  并发版本按 Syncthing 规则（修改时间新者胜、合并版本向量）出冲突副本；修改胜过删除；
+  并发版本按 Syncthing 规则（修改时间新者胜；赢家保留本地版本，输家把本地版本留成冲突副本并采用赢家版本，
+  不合并版本向量）；修改胜过删除；
   loopback 集成测试 + 对官方 Syncthing v2.2.0 实测通过
 - [x] 4. `stc-winfs`：Windows Cloud Files 适配器 —— 注册/连接同步根、`CfCreatePlaceholders`（MARK_IN_SYNC）、
   `FETCH_DATA` → 按块 `Request` → 校验 → `CfExecute(TRANSFER_DATA)`；loopback 占位符测试 + 对官方
   Syncthing v2.2.0 实测（占位符 → 读 → 水合，300 KB / 3 块）
 
   里程碑 4 留下的口子：
-  - 对端又更新了一个已有占位符（或已水合）的文件：`create_placeholder` 见到已存在的文件会跳过，不会换版本
-  - 占位符模式下的冲突（本地内容是占位符时）没处理
   - 没有做 `CfReportProviderProgress` 的定时心跳（只在每块之后报一次）
 - [x] 5. 固定 / 释放 / 驱逐证明 / 缓存上限 / 崩溃恢复
   - 驱逐证明：版本向量相等、大小 / `blocks_hash` / 块列表一致，且磁盘上的大小、mtime 没变过
@@ -59,9 +58,17 @@
     → `hydrate_pinned` 自动拉新内容。删旧→建新那段窗口用 `replace_in_flight` 让扫描别当成本地删除；
     旧文件删不掉（在用）就 2 秒后重试。实测：占位符 11→62 字节换成新占位符；pinned 水合文件 21→38 字节
     换完 pin 还在、自动水合新内容；发出 0 次 IndexUpdate（没有误通告）
+  - 占位符模式下的冲突：
+    - 本地有内容（已水合）且赢 → 保留本地文件与本地版本（扫描时已通告，不再合并版本向量、不再重发）；
+      对端看到并发版本后会把它那份留成冲突副本并同步回来（我们收到后建占位符）
+    - 本地有内容但输 → 先把本地内容复制成冲突副本，再采用对端版本（换占位符；pinned 照常恢复）
+    - 本地只是占位符（没水合、没内容）→ 没有内容可留，不造冲突副本，直接用对端版本
+    - 为什么赢家不能合并版本向量：合并后对输家是「严格更新」，Syncthing 会直接覆盖、不留冲突副本
+      （Syncthing 的冲突测试要求双方同时编辑后每边各有一个同名冲突副本）；赢家保留自己的版本即可
+    - 实测：本地胜出 → Syncthing 生成 `confA.sync-conflict-*` 并通告（45 B），我们建占位符；
+      远端胜出 → 我方冲突副本 `confB.sync-conflict-*`（40 B）同步到 Syncthing；再同步一轮 0 变化、无循环
 - [ ] 6. 之后：托盘 UI、发现 / 中继 / QUIC、其他平台
 
 ## 里程碑 5 还没补的
 
-- 占位符模式下的冲突没处理
 - 没有周期性的 `CfReportProviderProgress` 心跳（只有每块之后报一次）
