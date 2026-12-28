@@ -7,6 +7,7 @@ SyncTClient 的跨平台下一代：一个自己实现 BEP 的 Syncthing 扩展�
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 逻辑结构、边界、不变量
 - [docs/SCOPE.md](docs/SCOPE.md) — v0.1 范围与里程碑
+- [docs/PERF.md](docs/PERF.md) — 性能基线（占位符水合 / eager 下载）
 
 ```
 crates/

@@ -84,11 +84,17 @@
     （之后交给 `serve_fetch` 的等块心跳）。实测：挂起对端，同时读 q1（150000 B）/q2（180000 B）；q1 占住引擎，
     q2 排队期间 7 次「排队水合心跳」，恢复后两个读取都在 ~74.4 秒后成功（都超过 60 秒），文件完整水合；
     单测覆盖 pending 在取走 / 取消时清除、0 / 负 total 不登记
+  - 性能基线（2026-12-28，release / Syncthing v2.2.0 loopback）：见 `docs/PERF.md`。单文件占位符水合
+    256 MiB 32–36 MiB/s、1 GiB 69–113 MiB/s；4×256 MiB 并发总吞吐 36–47 MiB/s（与单文件基本持平），
+    末个读取等待 17–21 s；eager `stc-sync` 256 MiB 51–69 MiB/s（峰值内存 ~265 MB）。瓶颈是
+    `serve_fetch` 逐块串行（等对端与 CFAPI 传输不重叠）；优化候选：请求流水线、合并 `CfExecute` 传输
 - [ ] 6. 之后：托盘 UI、发现 / 中继 / QUIC、其他平台
 
 ## 里程碑 5 还没补的
 
-- 多条 `FETCH_DATA` 仍串行：排队请求现在有排队心跳、不会再 60 秒超时，但仍要等前面的文件传完；
-  要降低延迟需要并发 / 交错处理多个水合
+- 多条 `FETCH_DATA` 仍串行（性能基线见 `docs/PERF.md`）：排队请求不会再 60 秒超时，但 4×256 MiB 并发
+  总吞吐与单文件持平，末个读取等待 17–21 s；需要请求流水线（多块在途）/ 跨文件交错，另可合并
+  `CfExecute` 传输块来降低每块固定开销
 - 部分水合区间不跨重启：启动对账仍只按 `is_hydrated` 恢复完整水合；要支持 Partial 策略，需用
   `CfGetPlaceholderRangeInfo`（`CF_PLACEHOLDER_RANGE_INFO_ONDISK`）把磁盘上的区间恢复进账本
+- eager 下载（`stc-sync`）整文件先进内存（256 MiB 峰值 ~265 MB）；大文件需要改流式写盘
