@@ -848,6 +848,176 @@ fn loopback_fetch_heartbeat_while_waiting_for_slow_block() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn loopback_fetch_pipeline_handles_out_of_order_and_coalesces() {
+    use prost::Message;
+    use sha2::{Digest, Sha256};
+    use stc_protocol::messages::{
+        BlockInfo, Close, ClusterConfig, ErrorCode, FileInfoType, Folder, FolderType, Index,
+        MessageType, Request, Response,
+    };
+
+    let base = temp_base("fetch-pipeline");
+    let b = make_side(&base, "b");
+    let fake = DeviceIdentity::generate().unwrap();
+    let fake_id = fake.device_id();
+
+    const BLOCK: usize = 4096;
+    const BLOCKS: usize = 4;
+    let data: Vec<u8> = (0..(BLOCK * BLOCKS) as u32)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let len = data.len() as i64;
+    let file = FileInfo {
+        name: "pipeline.bin".to_owned(),
+        size: len,
+        modified_s: 1_700_000_000,
+        modified_by: 1,
+        sequence: 1,
+        blocks: (0..BLOCKS)
+            .map(|block| BlockInfo {
+                hash: Sha256::digest(&data[block * BLOCK..(block + 1) * BLOCK]).to_vec(),
+                offset: (block * BLOCK) as i64,
+                size: BLOCK as i32,
+            })
+            .collect(),
+        r#type: FileInfoType::File as i32,
+        block_size: BLOCK as i32,
+        no_permissions: true,
+        ..Default::default()
+    };
+    let index = Index {
+        folder: FOLDER.to_owned(),
+        files: vec![file],
+        last_sequence: 1,
+    };
+    let cluster = ClusterConfig {
+        folders: vec![Folder {
+            id: FOLDER.to_owned(),
+            label: "pipeline".to_owned(),
+            r#type: FolderType::SendReceive as i32,
+            ..Default::default()
+        }],
+        secondary: false,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let b_id = b.identity.clone();
+    let peer_data = data.clone();
+    let peer = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut conn = accept(tcp, &fake, Some(b_id.device_id())).unwrap();
+        conn.set_read_timeout(Duration::from_secs(5)).unwrap();
+        let _ = conn.read_cluster_config().unwrap();
+        conn.send_cluster_config(&cluster).unwrap();
+        conn.write_frame(MessageType::Index, &index.encode_to_vec())
+            .unwrap();
+
+        // 先收齐所有 Request 再回复：如果引擎还是逐块同步，这里会等不到第 2 个而超时。
+        let mut requests = Vec::new();
+        while requests.len() < BLOCKS {
+            let frame = conn.read_frame().expect("等 Request 超时");
+            if frame.message_type == MessageType::Request {
+                requests.push(Request::decode(frame.payload.as_slice()).unwrap());
+            }
+        }
+        assert!(requests.iter().all(|r| r.name == "pipeline.bin"));
+
+        // 故意逆序回复，引擎必须按文件顺序重组并合并交付。
+        for request in requests.iter().rev() {
+            let start = usize::try_from(request.offset).unwrap();
+            let response = Response {
+                id: request.id,
+                data: peer_data[start..start + BLOCK].to_vec(),
+                code: ErrorCode::NoError as i32,
+            };
+            conn.write_frame(MessageType::Response, &response.encode_to_vec())
+                .unwrap();
+        }
+        thread::sleep(Duration::from_millis(100));
+        conn.write_frame(
+            MessageType::Close,
+            &Close {
+                reason: "pipeline peer done".to_owned(),
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let conn = connect(&addr, &b.identity, Some(fake_id)).unwrap();
+    let store = IndexStore::open(&b.dir.join("index.db")).unwrap();
+    let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &b.root, b.identity.device_id());
+    sync.enable_placeholder_mode();
+    let mut host = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([fetch_job("pipeline.bin", len)]),
+        Vec::new(),
+    );
+    let report = sync
+        .run_mount(
+            &mut host,
+            Duration::from_millis(200),
+            Some(Duration::from_secs(3)),
+        )
+        .unwrap();
+    peer.join().unwrap();
+
+    assert_eq!(report.hydrations, 1);
+    assert_eq!(host.failed, 0);
+    // 4 个 4 KiB 块共 16 KiB，小于 4 MiB 合并阈值：一次交付，且顺序是文件顺序。
+    assert_eq!(host.transferred.len(), 1, "应合并成一次交付：{:?}", host.transferred);
+    assert_eq!(host.transferred[0].0, "pipeline.bin");
+    assert_eq!(host.transferred[0].1, 0);
+    assert_eq!(host.transferred[0].2, data);
+    assert!(sync.is_fully_hydrated("pipeline.bin"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_fetch_pipeline_flushes_large_file_in_chunks() {
+    let base = temp_base("fetch-pipeline-chunk");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    // 4.5 MB：超过 4 MiB 合并阈值，必须分多批交付，且最终字节完整。
+    let big: Vec<u8> = (0..4_500_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(a.root.join("chunk.bin"), &big).unwrap();
+
+    let host = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([fetch_job("chunk.bin", big.len() as i64)]),
+        Vec::new(),
+    );
+    let (sync, host, report) = placeholder_round_with(&a, &b, host, |_| {});
+    assert_eq!(report.hydrations, 1);
+    assert_eq!(host.failed, 0);
+    assert!(
+        host.transferred.len() >= 2,
+        "超过 4 MiB 应分多批交付：{:?}",
+        host.transferred
+            .iter()
+            .map(|(name, _, data)| (name.clone(), data.len()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(sync.hydrated_bytes(), big.len() as i64);
+    assert!(sync.is_fully_hydrated("chunk.bin"));
+
+    let mut assembled = vec![0u8; big.len()];
+    for (name, offset, data) in &host.transferred {
+        if name == "chunk.bin" {
+            let start = usize::try_from(*offset).unwrap();
+            assembled[start..start + data.len()].copy_from_slice(data);
+        }
+    }
+    assert_eq!(assembled, big);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
 // ---------------------------------------------------------------- 部分水合
 
 #[test]
@@ -900,9 +1070,14 @@ fn loopback_partial_fetches_covering_the_whole_file_become_complete() {
     let (sync, host, report) = placeholder_round_with(&a, &b, host, |_| {});
     assert_eq!(report.hydrations, 2);
     assert_eq!(host.failed, 0);
+    let transferred_bytes: i64 = host
+        .transferred
+        .iter()
+        .map(|(_, _, data)| data.len() as i64)
+        .sum();
     assert_eq!(
-        host.transferred.len(),
-        4,
+        transferred_bytes,
+        131_072 + 300_000,
         "第一段 1 块，第二段 3 块（含重复的第一块）"
     );
     assert_eq!(sync.hydrated_bytes(), 300_000);

@@ -54,6 +54,13 @@ pub fn aligned_fetch_range(offset: i64, length: i64, file_size: i64) -> Option<(
     (end > start).then_some((start, end))
 }
 
+/// 水合流水线：同时在途的块请求数上限。
+const FETCH_PIPELINE_DEPTH: usize = 8;
+/// 水合流水线：在途请求的总字节上限（防止大块文件一次占太多内存）。
+const FETCH_PIPELINE_BYTES: i64 = 16 * 1024 * 1024;
+/// 水合时一次 `CfExecute(TRANSFER_DATA)` 最多合并多少字节。
+const FETCH_TRANSFER_CHUNK: usize = 4 * 1024 * 1024;
+
 /// 占位符宿主：CFAPI 适配器实现它，引擎只认这个接口。
 pub trait PlaceholderHost {
     /// 对端有更新的版本，内容还没到本地：建/更新占位符。
@@ -595,6 +602,11 @@ impl FolderSync {
         Ok(())
     }
     /// 处理一条水合请求：把覆盖要的区间的块向对端要回来，逐块校验后交给 host。
+    /// 处理一条水合请求：把覆盖要的区间的块向对端要回来，逐块校验后交给 host。
+    ///
+    /// 块请求按窗口流水线发送（多块在途），响应按 id 对应回块；收到的块先按文件顺序
+    /// 攒成连续段，再合并交给 Windows。这样对端准备下一块时本地可以校验/传输当前块，
+    /// 也把多次 `CfExecute(TRANSFER_DATA)` 合并成更少的调用。
     fn serve_fetch(
         &mut self,
         job: &FetchJob,
@@ -606,83 +618,213 @@ impl FolderSync {
             println!("[水合] {}：对端索引里没有这个文件", job.name);
             host.fail(job, job.offset & !(SECTOR - 1), job.length.max(1));
             return Ok(());
-          };
+        };
 
-          let file_size = peer_file.size.max(0);
-          let Some((start, end)) = aligned_fetch_range(job.offset, job.length, file_size) else {
-              return Ok(());
-          };
+        let file_size = peer_file.size.max(0);
+        let Some((start, end)) = aligned_fetch_range(job.offset, job.length, file_size) else {
+            return Ok(());
+        };
 
         self.report.hydrations += 1;
         println!("[水合] {} [{start}..{end})", job.name);
         let total = end - start;
         let mut done: i64 = 0;
-        // 本次实际交给 Windows 的字节区间（整块交付，可能比请求的区间大）。
+        // 本次实际交给 Windows 的字节区间（块合并后交付，可能比请求的区间大）。
         let mut delivered: Vec<(i64, i64)> = Vec::new();
         // Windows 的 FETCH_DATA 回调 60 秒收不到任何进度会失败。等慢块时读超时
-        // （200ms）会不停回来，就在 wait_response 的 idle 回调里按 fetch_heartbeat
-        // 补报当前进度（done 可能一直没变）；每块完成后的进度上报照旧。
+        // （200ms）会不停回来，就在事件循环里按 fetch_heartbeat 补报当前进度。
         let heartbeat = self.fetch_heartbeat;
         let mut last_report = Instant::now();
 
-        for (position, block) in peer_file.blocks.iter().enumerate() {
-            let block_end = block.offset + i64::from(block.size);
-            if block_end <= start || block.offset >= end {
-                continue;
-            }
-            if host.is_cancelled(job) {
+        // 本次水合失败：告诉 Windows、把已交付的区间记账，然后结束。
+        macro_rules! abort_fetch {
+            ($($arg:tt)*) => {{
+                println!("[水合] {}：{}", job.name, format_args!($($arg)*));
+                host.fail(job, start, total);
                 self.record_hydration(&job.name, file_size, &delivered);
-                println!("[水合] {}：取消了", job.name);
                 return Ok(());
+            }};
+        }
+
+        // 覆盖请求区间的块（按文件顺序）。
+        let block_positions: Vec<usize> = peer_file
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| {
+                let block_end = block.offset + i64::from(block.size);
+                block_end > start && block.offset < end
+            })
+            .map(|(position, _)| position)
+            .collect();
+
+        if !block_positions.is_empty() {
+            let mut next_send = 0usize;
+            let mut next_transfer = 0usize;
+            let mut in_flight_bytes: i64 = 0;
+            let mut outstanding: HashMap<i32, usize> = HashMap::new();
+            let mut received: HashMap<usize, Vec<u8>> = HashMap::new();
+            let mut ready_buf: Vec<u8> = Vec::with_capacity(FETCH_TRANSFER_CHUNK);
+            let mut ready_offset: i64 = 0;
+            // 把已经攒好的连续数据交付给 Windows，并记进账本。
+            macro_rules! flush_ready {
+                () => {{
+                    if !ready_buf.is_empty() {
+                        let offset = ready_offset;
+                        let len = ready_buf.len() as i64;
+                        host.transfer(job, offset, &ready_buf);
+                        delivered.push((offset.max(0), (offset + len).min(file_size)));
+                        done = (done + len).min(total);
+                        host.progress(job, total, done);
+                        ready_buf.clear();
+                    }
+                }};
             }
 
-            let id = self.next_request_id;
-            self.next_request_id = self.next_request_id.wrapping_add(1);
-            let request = Request {
-                id,
-                folder: self.folder_id.clone(),
-                name: job.name.clone(),
-                offset: block.offset,
-                size: block.size,
-                hash: block.hash.clone(),
-                from_temporary: false,
-                block_no: i32::try_from(position).unwrap_or(0),
-            };
-            self.conn
-                .write_frame(MessageType::Request, &request.encode_to_vec())?;
+            loop {
+                if host.is_cancelled(job) {
+                    self.record_hydration(&job.name, file_size, &delivered);
+                    println!("[水合] {}：取消了", job.name);
+                    return Ok(());
+                }
 
-            let data = match self.wait_response_with(id, || {
+                // 维持窗口：在途数量 / 字节没到上限就继续发下一块。
+                while next_send < block_positions.len()
+                    && outstanding.len() < FETCH_PIPELINE_DEPTH
+                {
+                    let position = block_positions[next_send];
+                    let block = &peer_file.blocks[position];
+                    let block_bytes = i64::from(block.size);
+                    if in_flight_bytes > 0
+                        && in_flight_bytes + block_bytes > FETCH_PIPELINE_BYTES
+                    {
+                        break;
+                    }
+                    let id = self.next_request_id;
+                    self.next_request_id = self.next_request_id.wrapping_add(1);
+                    let request = Request {
+                        id,
+                        folder: self.folder_id.clone(),
+                        name: job.name.clone(),
+                        offset: block.offset,
+                        size: block.size,
+                        hash: block.hash.clone(),
+                        from_temporary: false,
+                        block_no: i32::try_from(position).unwrap_or(0),
+                    };
+                    self.conn
+                        .write_frame(MessageType::Request, &request.encode_to_vec())?;
+                    outstanding.insert(id, position);
+                    in_flight_bytes += block_bytes;
+                    next_send += 1;
+                }
+
                 if last_report.elapsed() >= heartbeat {
                     host.progress(job, total, done);
                     println!("[水合] {}：仍在等块（{done}/{total} B，心跳）", job.name);
                     last_report = Instant::now();
                 }
-            }) {
-                Ok(data) => data,
-                Err(e) => {
-                    println!("[水合] {}：取块失败 {e}", job.name);
-                    host.fail(job, start, total);
-                    self.record_hydration(&job.name, file_size, &delivered);
-                    return Ok(());
+
+                let frame = match self.conn.read_frame() {
+                    Ok(frame) => frame,
+                    Err(TransportError::Io(e))
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => abort_fetch!("取块失败 {e}"),
+                };
+
+                match frame.message_type {
+                    MessageType::Response => {
+                        let response = match Response::decode(frame.payload.as_slice()) {
+                            Ok(response) => response,
+                            Err(e) => abort_fetch!("取块失败 {e}"),
+                        };
+                        let Some(position) = outstanding.remove(&response.id) else {
+                            // 可能是已取消/失败的那次请求留下的响应。
+                            continue;
+                        };
+                        in_flight_bytes -= i64::from(peer_file.blocks[position].size);
+                        if response.code != ErrorCode::NoError as i32 {
+                            abort_fetch!(
+                                "对端拒绝请求 {}：错误码 {}",
+                                response.id,
+                                response.code
+                            );
+                        }
+                        let block = &peer_file.blocks[position];
+                        let digest: [u8; 32] = Sha256::digest(&response.data).into();
+                        if response.data.len() != block.size as usize
+                            || digest.as_slice() != block.hash.as_slice()
+                        {
+                            abort_fetch!("块 {position} 校验不过");
+                        }
+                        received.insert(position, response.data);
+
+                        let mut flushed = false;
+                        // 按文件顺序把已到的连续块攒进 ready_buf；到阈值就交付。
+                        while next_transfer < block_positions.len() {
+                            let position = block_positions[next_transfer];
+                            let Some(data) = received.remove(&position) else {
+                                break;
+                            };
+                            let block = &peer_file.blocks[position];
+                            if !ready_buf.is_empty()
+                                && block.offset != ready_offset + ready_buf.len() as i64
+                            {
+                                flush_ready!();
+                                flushed = true;
+                            }
+                            if ready_buf.is_empty() {
+                                ready_offset = block.offset;
+                            }
+                            ready_buf.extend_from_slice(&data);
+                            next_transfer += 1;
+                            if ready_buf.len() >= FETCH_TRANSFER_CHUNK {
+                                flush_ready!();
+                                flushed = true;
+                            }
+                        }
+
+                        if next_transfer == block_positions.len()
+                            && outstanding.is_empty()
+                            && received.is_empty()
+                        {
+                            flush_ready!();
+                            break;
+                        }
+                        if flushed {
+                            last_report = Instant::now();
+                        }
+                    }
+                    MessageType::Request => {
+                        if let Err(e) = self.serve_request(&frame.payload) {
+                            abort_fetch!("取块失败 {e}");
+                        }
+                    }
+                    MessageType::Index | MessageType::IndexUpdate => {
+                        if let Err(e) = self.handle(&frame) {
+                            abort_fetch!("取块失败 {e}");
+                        }
+                    }
+                    MessageType::Ping => {
+                        if let Err(e) = self
+                            .conn
+                            .write_frame(MessageType::Ping, &Ping {}.encode_to_vec())
+                        {
+                            abort_fetch!("取块失败 {e}");
+                        }
+                    }
+                    MessageType::Close => {
+                        abort_fetch!("对端在等回答时关闭了连接");
+                    }
+                    _ => {}
                 }
-            };
-
-            let digest: [u8; 32] = Sha256::digest(&data).into();
-            if data.len() != block.size as usize || digest.as_slice() != block.hash.as_slice() {
-                println!("[水合] {}：块 {position} 校验不过", job.name);
-                host.fail(job, start, total);
-                self.record_hydration(&job.name, file_size, &delivered);
-                return Ok(());
             }
-
-            host.transfer(job, block.offset, &data);
-            delivered.push((
-                block.offset.max(0),
-                (block.offset + data.len() as i64).min(file_size),
-            ));
-            done = (done + data.len() as i64).min(total);
-            host.progress(job, total, done);
-            last_report = Instant::now();
         }
 
         let complete = self.record_hydration(&job.name, file_size, &delivered);
@@ -1270,7 +1412,7 @@ impl FolderSync {
     }
 
     /// 同 `wait_response`；每轮循环（包括读超时）都先调一次 `on_idle`。
-    /// 水合时用它按时间补报进度（Windows 的 FETCH_DATA 有 60 秒超时）。
+    /// 水合已经改用 `serve_fetch` 的流水线事件循环；这里留给 eager 下载等同步等待路径。
     fn wait_response_with<F: FnMut()>(
         &mut self,
         id: i32,
