@@ -79,10 +79,16 @@
     - 现状：WinRT 注册是 `HydrationPolicy::Full`，实测读 4KB 和 `CfHydratePlaceholder(0, 4096)` 都要求整文件
       `[0..300000)`；区间账本是为 Partial 策略 / 重叠请求准备的。部分水合区间目前只在本次进程内
 
+  - 排队水合心跳：`FETCH_DATA` 回调一进来就在 `CallbackState.pending` 登记（按 transfer_key）；引擎还没取走时
+    由后台线程每 10 秒补报一次 `CfReportProviderProgress(done=0)`，`next_fetch` 取走或回调取消时停止
+    （之后交给 `serve_fetch` 的等块心跳）。实测：挂起对端，同时读 q1（150000 B）/q2（180000 B）；q1 占住引擎，
+    q2 排队期间 7 次「排队水合心跳」，恢复后两个读取都在 ~74.4 秒后成功（都超过 60 秒），文件完整水合；
+    单测覆盖 pending 在取走 / 取消时清除、0 / 负 total 不登记
 - [ ] 6. 之后：托盘 UI、发现 / 中继 / QUIC、其他平台
 
 ## 里程碑 5 还没补的
 
-- 多条 `FETCH_DATA` 仍串行处理：排在后面的请求在轮到自己之前没有心跳，前面的大文件拖过 60 秒时仍可能超时
+- 多条 `FETCH_DATA` 仍串行：排队请求现在有排队心跳、不会再 60 秒超时，但仍要等前面的文件传完；
+  要降低延迟需要并发 / 交错处理多个水合
 - 部分水合区间不跨重启：启动对账仍只按 `is_hydrated` 恢复完整水合；要支持 Partial 策略，需用
   `CfGetPlaceholderRangeInfo`（`CF_PLACEHOLDER_RANGE_INFO_ONDISK`）把磁盘上的区间恢复进账本

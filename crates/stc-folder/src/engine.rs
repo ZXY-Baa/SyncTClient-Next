@@ -40,6 +40,20 @@ pub struct FetchJob {
     pub connection_key: i64,
 }
 
+/// 把一条 `FETCH_DATA` 请求对齐到 4 KiB 扇区，得到实际要覆盖的 `[start, end)`。
+/// 空区间（文件为空 / 起点在文件末尾之后）返回 `None`。
+///
+/// 引擎和 CFAPI 回调都用它：引擎算要请求的块，回调算排队心跳里报的 total。
+#[must_use]
+pub fn aligned_fetch_range(offset: i64, length: i64, file_size: i64) -> Option<(i64, i64)> {
+    const SECTOR: i64 = 4096;
+    let file_size = file_size.max(0);
+    let start = offset & !(SECTOR - 1);
+    let requested_end = (offset + length).min(file_size);
+    let end = ((requested_end + SECTOR - 1) & !(SECTOR - 1)).min(file_size);
+    (end > start).then_some((start, end))
+}
+
 /// 占位符宿主：CFAPI 适配器实现它，引擎只认这个接口。
 pub trait PlaceholderHost {
     /// 对端有更新的版本，内容还没到本地：建/更新占位符。
@@ -592,15 +606,12 @@ impl FolderSync {
             println!("[水合] {}：对端索引里没有这个文件", job.name);
             host.fail(job, job.offset & !(SECTOR - 1), job.length.max(1));
             return Ok(());
-        };
+          };
 
-        let file_size = peer_file.size.max(0);
-        let start = job.offset & !(SECTOR - 1);
-        let requested_end = (job.offset + job.length).min(file_size);
-        let end = ((requested_end + SECTOR - 1) & !(SECTOR - 1)).min(file_size);
-        if end <= start {
-            return Ok(());
-        }
+          let file_size = peer_file.size.max(0);
+          let Some((start, end)) = aligned_fetch_range(job.offset, job.length, file_size) else {
+              return Ok(());
+          };
 
         self.report.hydrations += 1;
         println!("[水合] {} [{start}..{end})", job.name);
@@ -1505,7 +1516,24 @@ fn now_millis() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::HydratedFile;
+    use super::{HydratedFile, aligned_fetch_range};
+
+    #[test]
+    fn fetch_range_is_sector_aligned_and_clamped_to_file() {
+        assert_eq!(aligned_fetch_range(0, 4096, 300_000), Some((0, 4096)));
+        assert_eq!(aligned_fetch_range(5000, 10, 300_000), Some((4096, 8192)));
+        assert_eq!(aligned_fetch_range(4096, 1, 300_000), Some((4096, 8192)));
+        assert_eq!(
+            aligned_fetch_range(299_000, 5000, 300_000),
+            Some((294_912, 300_000))
+        );
+        assert_eq!(
+            aligned_fetch_range(300_000, 4096, 300_000),
+            Some((299_008, 300_000))
+        );
+        assert_eq!(aligned_fetch_range(303_104, 4096, 300_000), None);
+        assert_eq!(aligned_fetch_range(0, 4096, 0), None);
+    }
 
     #[test]
     fn hydrated_file_merges_overlapping_and_adjacent_ranges() {

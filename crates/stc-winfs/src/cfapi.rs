@@ -8,19 +8,20 @@
 //!   不是 sizeof(CF_OPERATION_PARAMETERS)；
 //! - 传数据前缓冲区要 4 KiB 对齐；0x8007018E 表示「这个范围已经填好了」，不算错。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use windows::core::{GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, NTSTATUS};
 use windows::Win32::Storage::CloudFilters::*;
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO};
 
-use stc_folder::engine::FetchJob;
+use stc_folder::engine::{FetchJob, aligned_fetch_range};
 use stc_protocol::messages::{FileInfo, FileInfoType};
 
 /// 4 KiB —— CfAPI 要求传输的起点按扇区对齐；只有文件末尾那块可以例外。
@@ -48,19 +49,53 @@ pub enum CallbackEvent {
     Dehydrated { name: String },
 }
 
+/// 已进回调、但引擎还没开始处理的 `FETCH_DATA`。排队期间也要报进度。
+#[derive(Clone, Copy)]
+struct PendingFetch {
+    connection_key: i64,
+    transfer_key: i64,
+    total: i64,
+}
+
 /// 回调里能拿到的共享状态（注册时当 CallbackContext 传进去）。
 pub struct CallbackState {
     sender: Mutex<Sender<CallbackEvent>>,
     cancelled: Mutex<HashSet<i64>>,
+    /// 引擎还没取走的 FETCH_DATA（按 transfer_key 记）。
+    pending: Mutex<HashMap<i64, PendingFetch>>,
     /// 同步根在卷内的相对路径（小写，`\\...`），用来把 NormalizedPath 折回相对名。
     root_relative: String,
 }
 
 impl CallbackState {
+    fn register_pending(&self, connection_key: i64, transfer_key: i64, total: i64) {
+        if total <= 0 {
+            return;
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.insert(
+                transfer_key,
+                PendingFetch {
+                    connection_key,
+                    transfer_key,
+                    total,
+                },
+            );
+        }
+    }
+
+    /// 引擎开始处理（或取消）这条水合：排队心跳不用再报了，交给引擎自己的心跳。
+    pub fn clear_pending(&self, transfer_key: i64) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&transfer_key);
+        }
+    }
+
     fn cancel(&self, transfer_key: i64) {
         if let Ok(mut set) = self.cancelled.lock() {
             set.insert(transfer_key);
         }
+        self.clear_pending(transfer_key);
     }
 
     #[must_use]
@@ -117,8 +152,17 @@ unsafe extern "system" fn fetch_data_callback(
             connection_key: info.ConnectionKey.0,
         };
 
-        if let Ok(sender) = state.sender.lock() {
-            let _ = sender.send(CallbackEvent::Fetch(job));
+        if let Some((start, end)) = aligned_fetch_range(job.offset, job.length, job.file_size) {
+            state.register_pending(job.connection_key, job.transfer_key, end - start);
+        }
+        let transfer_key = job.transfer_key;
+        let sent = state
+            .sender
+            .lock()
+            .map(|sender| sender.send(CallbackEvent::Fetch(job)).is_ok())
+            .unwrap_or(false);
+        if !sent {
+            state.clear_pending(transfer_key);
         }
     }));
 }
@@ -344,6 +388,39 @@ pub struct MountConnection {
     pub events: Receiver<CallbackEvent>,
 }
 
+/// 排队中的 `FETCH_DATA` 也要定期报进度：Windows 的 60 秒超时从回调进来时就开始算，
+/// 不是等引擎轮到它才开始算。活跃请求由 `serve_fetch` 的心跳负责；这里只覆盖引擎还没
+/// 取走（`next_fetch` 会清掉 pending）的请求，每 10 秒报一次 `done=0`。
+fn start_queued_heartbeat(state: &Arc<CallbackState>) {
+    const INTERVAL: Duration = Duration::from_secs(10);
+    let weak = Arc::downgrade(state);
+    let spawned = std::thread::Builder::new()
+        .name("stc-fetch-queued-heartbeat".to_owned())
+        .spawn(move || loop {
+            std::thread::sleep(INTERVAL);
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            let pending: Vec<PendingFetch> = {
+                let guard = state
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.values().copied().collect()
+            };
+            for item in pending {
+                report_progress(item.connection_key, item.transfer_key, item.total, 0);
+                println!(
+                    "[winfs] 排队水合心跳：transfer_key={}（0/{} B）",
+                    item.transfer_key, item.total
+                );
+            }
+        });
+    if let Err(e) = spawned {
+        println!("[winfs] 排队水合心跳线程启动失败：{e}");
+    }
+}
+
 /// 注册回调并连上同步根。
 pub fn connect_sync_root(root: &Path) -> Result<MountConnection, String> {
     let root_w = wide(&root.to_string_lossy());
@@ -361,6 +438,7 @@ pub fn connect_sync_root(root: &Path) -> Result<MountConnection, String> {
     let state = Arc::new(CallbackState {
         sender: Mutex::new(sender),
         cancelled: Mutex::new(HashSet::new()),
+        pending: Mutex::new(HashMap::new()),
         root_relative,
     });
 
@@ -379,6 +457,7 @@ pub fn connect_sync_root(root: &Path) -> Result<MountConnection, String> {
     }
     .map_err(|e| format!("CfConnectSyncRoot: {e}"))?;
 
+    start_queued_heartbeat(&state);
     Ok(MountConnection {
         key: key.0,
         state,
@@ -710,4 +789,51 @@ pub fn hydrate_placeholder(path: &Path) -> Result<(), String> {
 /// 设成「始终保留」（PINNED）。
 pub fn pin(path: &Path) -> Result<(), String> {
     set_pin_state(path, CF_PIN_STATE_PINNED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CallbackEvent, CallbackState};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::Mutex;
+
+    fn state() -> (CallbackState, Receiver<CallbackEvent>) {
+        let (sender, events) = channel();
+        (
+            CallbackState {
+                sender: Mutex::new(sender),
+                cancelled: Mutex::new(HashSet::new()),
+                pending: Mutex::new(HashMap::new()),
+                root_relative: String::new(),
+            },
+            events,
+        )
+    }
+
+    #[test]
+    fn queued_fetch_pending_is_cleared_when_started_or_cancelled() {
+        let (state, _events) = state();
+        state.register_pending(7, 11, 4096);
+        state.register_pending(7, 12, 8192);
+        assert_eq!(state.pending.lock().unwrap().len(), 2);
+
+        // 引擎取走 → 排队心跳停，由引擎心跳接管。
+        state.clear_pending(11);
+        assert!(!state.pending.lock().unwrap().contains_key(&11));
+        assert!(state.pending.lock().unwrap().contains_key(&12));
+
+        // Windows 取消 → 也停。
+        state.cancel(12);
+        assert!(state.pending.lock().unwrap().is_empty());
+        assert!(state.is_cancelled(12));
+    }
+
+    #[test]
+    fn zero_or_negative_total_is_not_queued() {
+        let (state, _events) = state();
+        state.register_pending(7, 13, 0);
+        state.register_pending(7, 14, -1);
+        assert!(state.pending.lock().unwrap().is_empty());
+    }
 }

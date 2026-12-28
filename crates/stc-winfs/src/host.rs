@@ -56,7 +56,11 @@ impl PlaceholderHost for CfHost {
     fn next_fetch(&mut self) -> Option<FetchJob> {
         loop {
             match self.events.try_recv() {
-                Ok(CallbackEvent::Fetch(job)) => return Some(job),
+                Ok(CallbackEvent::Fetch(job)) => {
+                    // 轮到它了：排队心跳停止，之后由引擎自己的 serve_fetch 心跳接管。
+                    self.state.clear_pending(job.transfer_key);
+                    return Some(job);
+                }
                 Ok(CallbackEvent::Cancel { transfer_key }) => {
                     let _ = transfer_key;
                     // CallbackState 里已经记下了（callback 直接写的），这里不用再做。
