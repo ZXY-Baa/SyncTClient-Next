@@ -83,6 +83,13 @@ pub trait PlaceholderHost {
         false
     }
 
+    /// 占位符当前实际在磁盘上的水合区间（启动对账用）。
+    ///
+    /// 不是占位符、或平台不支持查询时返回 `None`，由 `is_hydrated` / 本地索引兜底。
+    fn on_disk_ranges(&self, _name: &str) -> Option<Vec<(i64, i64)>> {
+        None
+    }
+
     /// 用户把这个文件设成「始终保留」了吗？
     fn is_pinned(&self, _name: &str) -> bool {
         false
@@ -906,31 +913,50 @@ impl FolderSync {
 
     // ------------------------------------------------------------ 缓存 / 释放
 
-    /// 启动对账：清掉上次崩溃留下的临时文件，按磁盘上的实际属性重建缓存账本。
+    /// 启动对账：清掉上次崩溃留下的临时文件，按磁盘上的实际属性和区间重建缓存账本。
     ///
-    /// 只恢复完整水合的文件；部分水合的区间账本目前只在本次进程内有效。
+    /// 完整水合（含普通非占位符文件）按 `is_hydrated` 记整文件；仍是占位符但已有一部分
+    /// 数据落盘的，向宿主查询磁盘上的区间并合并进账本（Progressive 策略下重启后靠它
+    /// 恢复部分水合状态）。查不到区间的文件按未水合处理。
     fn reconcile_startup(&mut self, host: &dyn PlaceholderHost) {
         self.cleanup_temp_files();
         let now = now_millis();
         let mut hydrated: HashMap<String, HydratedFile> = HashMap::new();
+        let mut partial = 0usize;
         match self.store.all_local() {
             Ok(entries) => {
                 for file in entries {
                     if file.deleted || file.r#type == FileInfoType::Directory as i32 {
                         continue;
                     }
+                    let size = file.size.max(0);
                     if host.is_hydrated(&file.name) {
-                        hydrated.insert(
-                            file.name.clone(),
-                            HydratedFile::full(file.size.max(0), now),
-                        );
+                        hydrated.insert(file.name.clone(), HydratedFile::full(size, now));
+                        continue;
+                    }
+                    let Some(ranges) = host.on_disk_ranges(&file.name) else {
+                        continue;
+                    };
+                    let mut entry = HydratedFile::empty(size, now);
+                    for (start, end) in ranges {
+                        entry.add(start, end);
+                    }
+                    if entry.bytes() > 0 {
+                        if !entry.is_complete() {
+                            partial += 1;
+                        }
+                        hydrated.insert(file.name.clone(), entry);
                     }
                 }
             }
             Err(e) => println!("[对账] 读本地索引失败：{e}"),
         }
+        let bytes: i64 = hydrated.values().map(HydratedFile::bytes).sum();
         if !hydrated.is_empty() {
-            println!("[对账] 启动时已有 {} 个水合文件", hydrated.len());
+            println!(
+                "[对账] 启动时恢复 {} 个文件的水合账本（部分水合 {partial} 个，共 {bytes} B）",
+                hydrated.len()
+            );
         }
         self.hydrated = hydrated;
     }

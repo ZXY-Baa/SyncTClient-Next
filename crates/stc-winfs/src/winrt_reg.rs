@@ -63,7 +63,15 @@ pub fn is_registered(id: &str) -> bool {
     false
 }
 
-/// 用 WinRT 注册同步根。已经注册过就直接返回 Ok。
+/// 当前这条同步根注册用的水合策略；没注册或读不到就返回 None。
+fn current_hydration_policy(id: &str) -> Option<StorageProviderHydrationPolicy> {
+    StorageProviderSyncRootManager::GetSyncRootInformationForId(&HSTRING::from(id))
+        .ok()
+        .and_then(|info| info.HydrationPolicy().ok())
+}
+
+/// 用 WinRT 注册同步根。已经注册且水合策略正确就直接返回 Ok；
+/// 旧策略（例如早期版本注册的 `Full`）会就地刷新为 `Progressive`。
 pub fn register(
     root: &Path,
     id: &str,
@@ -71,10 +79,50 @@ pub fn register(
     icon_resource: &str,
     version: &str,
 ) -> Result<(), String> {
+    let id_w = HSTRING::from(id);
     if is_registered(id) {
-        return Ok(());
+        let existing = current_hydration_policy(id);
+        if existing == Some(StorageProviderHydrationPolicy::Progressive) {
+            return Ok(());
+        }
+        println!(
+            "[winfs] 同步根 {id} 已注册（水合策略 {existing:?}），升级为 Progressive"
+        );
+        // 同 ID 重新 Register 可以刷新注册信息（不先 Unregister，尽量不影响 Shell 状态）。
+        match register_info(root, id, display_name, icon_resource, version) {
+            Ok(()) => {
+                if current_hydration_policy(id)
+                    == Some(StorageProviderHydrationPolicy::Progressive)
+                {
+                    println!("[winfs] 同步根水合策略已刷新为 Progressive");
+                    return Ok(());
+                }
+                println!("[winfs] 直接刷新后策略仍未变，改走 Unregister + Register");
+            }
+            Err(e) => {
+                println!("[winfs] 直接刷新注册失败（{e}），改走 Unregister + Register");
+            }
+        }
+        // WinRT 的 Unregister 不删同步根里的文件（与 CfUnregisterSyncRoot 不同）。
+        StorageProviderSyncRootManager::Unregister(&id_w)
+            .map_err(|e| format!("Unregister：{e}"))?;
     }
 
+    register_info(root, id, display_name, icon_resource, version)?;
+    if let Some(policy) = current_hydration_policy(id) {
+        println!("[winfs] 同步根已注册（水合策略 {policy:?}）：{id}");
+    }
+    Ok(())
+}
+
+/// 构造注册信息并调 `Register`。
+fn register_info(
+    root: &Path,
+    id: &str,
+    display_name: &str,
+    icon_resource: &str,
+    version: &str,
+) -> Result<(), String> {
     let path_text = root.to_string_lossy().into_owned();
     let folder = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(path_text.as_str()))
         .map_err(|e| format!("GetFolderFromPathAsync：{e}"))?
@@ -89,7 +137,8 @@ pub fn register(
         info.SetDisplayNameResource(&HSTRING::from(display_name))?;
         info.SetIconResource(&HSTRING::from(icon_resource))?;
         info.SetVersion(&HSTRING::from(version))?;
-        info.SetHydrationPolicy(StorageProviderHydrationPolicy::Full)?;
+        // 按需水合：读多少先水合多少；Progressive 会在用户句柄仍打开时继续在后台补齐。
+        info.SetHydrationPolicy(StorageProviderHydrationPolicy::Progressive)?;
         info.SetHydrationPolicyModifier(StorageProviderHydrationPolicyModifier::None)?;
         info.SetPopulationPolicy(StorageProviderPopulationPolicy::AlwaysFull)?;
         info.SetInSyncPolicy(StorageProviderInSyncPolicy::FileLastWriteTime)?;

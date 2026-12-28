@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
-use stc_folder::engine::{FetchJob, PlaceholderHost};
+use stc_folder::engine::{FetchJob, PlaceholderHost, aligned_fetch_range};
 use stc_protocol::messages::FileInfo;
 
 use crate::cfapi::{self, CallbackEvent, CallbackState};
@@ -58,7 +58,11 @@ impl PlaceholderHost for CfHost {
             match self.events.try_recv() {
                 Ok(CallbackEvent::Fetch(job)) => {
                     // 轮到它了：排队心跳停止，之后由引擎自己的 serve_fetch 心跳接管。
-                    self.state.clear_pending(job.transfer_key);
+                    if let Some((start, end)) =
+                        aligned_fetch_range(job.offset, job.length, job.file_size)
+                    {
+                        self.state.clear_pending(job.transfer_key, start, end);
+                    }
                     return Some(job);
                 }
                 Ok(CallbackEvent::Cancel { transfer_key }) => {
@@ -96,11 +100,21 @@ impl PlaceholderHost for CfHost {
     }
 
     fn is_cancelled(&self, job: &FetchJob) -> bool {
-        self.state.is_cancelled(job.transfer_key) || job.transfer_key == 0
+        self.state.is_cancelled(job)
     }
 
     fn is_hydrated(&self, name: &str) -> bool {
         cfapi::is_hydrated(&self.path_of(name))
+    }
+
+    fn on_disk_ranges(&self, name: &str) -> Option<Vec<(i64, i64)>> {
+        match cfapi::placeholder_on_disk_ranges(&self.path_of(name)) {
+            Ok(ranges) => Some(ranges),
+            Err(e) => {
+                println!("[winfs] 查询 {name} 的盘上水合区间失败：{e}");
+                None
+            }
+        }
     }
 
     fn is_pinned(&self, name: &str) -> bool {

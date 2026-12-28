@@ -67,7 +67,7 @@ fn main() -> ExitCode {
         info.SetDisplayNameResource(&HSTRING::from("SyncTClient Next - probe"))?;
         info.SetIconResource(&HSTRING::from("%SystemRoot%\\system32\\imageres.dll,-1043"))?;
         info.SetVersion(&HSTRING::from("0.1.0"))?;
-        info.SetHydrationPolicy(StorageProviderHydrationPolicy::Full)?;
+        info.SetHydrationPolicy(StorageProviderHydrationPolicy::Progressive)?;
         info.SetHydrationPolicyModifier(StorageProviderHydrationPolicyModifier::None)?;
         info.SetPopulationPolicy(StorageProviderPopulationPolicy::AlwaysFull)?;
         info.SetInSyncPolicy(StorageProviderInSyncPolicy::FileLastWriteTime)?;

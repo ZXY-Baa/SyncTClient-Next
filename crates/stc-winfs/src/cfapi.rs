@@ -8,7 +8,7 @@
 //!   不是 sizeof(CF_OPERATION_PARAMETERS)；
 //! - 传数据前缓冲区要 4 KiB 对齐；0x8007018E 表示「这个范围已经填好了」，不算错。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
@@ -17,9 +17,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows::core::{GUID, HRESULT, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, NTSTATUS};
+use windows::Win32::Foundation::{
+    ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NOT_A_CLOUD_FILE, HANDLE, NTSTATUS,
+};
 use windows::Win32::Storage::CloudFilters::*;
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_READ_ATTRIBUTES,
+};
 
 use stc_folder::engine::{FetchJob, aligned_fetch_range};
 use stc_protocol::messages::{FileInfo, FileInfoType};
@@ -50,6 +54,9 @@ pub enum CallbackEvent {
 }
 
 /// 已进回调、但引擎还没开始处理的 `FETCH_DATA`。排队期间也要报进度。
+///
+/// 同一个 `transfer_key` 会被 Windows 复用（例如后台预取取消后，重新打开文件又拿到同一个
+/// key），所以待办按 `(transfer_key, 区间)` 记，取消也按区间判断，不能只记 key。
 #[derive(Clone, Copy)]
 struct PendingFetch {
     connection_key: i64,
@@ -60,21 +67,23 @@ struct PendingFetch {
 /// 回调里能拿到的共享状态（注册时当 CallbackContext 传进去）。
 pub struct CallbackState {
     sender: Mutex<Sender<CallbackEvent>>,
-    cancelled: Mutex<HashSet<i64>>,
-    /// 引擎还没取走的 FETCH_DATA（按 transfer_key 记）。
-    pending: Mutex<HashMap<i64, PendingFetch>>,
+    /// transfer_key → 已被 Windows 取消的区间 `[start, end)`。
+    cancelled: Mutex<HashMap<i64, Vec<(i64, i64)>>>,
+    /// 引擎还没取走的 FETCH_DATA：`(transfer_key, start, end)` → 进度信息。
+    pending: Mutex<HashMap<(i64, i64, i64), PendingFetch>>,
     /// 同步根在卷内的相对路径（小写，`\\...`），用来把 NormalizedPath 折回相对名。
     root_relative: String,
 }
 
 impl CallbackState {
-    fn register_pending(&self, connection_key: i64, transfer_key: i64, total: i64) {
+    fn register_pending(&self, connection_key: i64, transfer_key: i64, start: i64, end: i64) {
+        let total = end - start;
         if total <= 0 {
             return;
         }
         if let Ok(mut pending) = self.pending.lock() {
             pending.insert(
-                transfer_key,
+                (transfer_key, start, end),
                 PendingFetch {
                     connection_key,
                     transfer_key,
@@ -85,24 +94,69 @@ impl CallbackState {
     }
 
     /// 引擎开始处理（或取消）这条水合：排队心跳不用再报了，交给引擎自己的心跳。
-    pub fn clear_pending(&self, transfer_key: i64) {
+    pub fn clear_pending(&self, transfer_key: i64, start: i64, end: i64) {
         if let Ok(mut pending) = self.pending.lock() {
-            pending.remove(&transfer_key);
+            pending.remove(&(transfer_key, start, end));
         }
     }
 
-    fn cancel(&self, transfer_key: i64) {
-        if let Ok(mut set) = self.cancelled.lock() {
-            set.insert(transfer_key);
+    /// 新的 FETCH_DATA 到来：同一 transfer_key 之前留下的取消记录如果与这次请求的区间重叠，
+    /// 属于上一次操作（transfer_key 会被复用），不能用来取消这次请求；先清掉。
+    fn clear_cancelled_overlapping(&self, transfer_key: i64, start: i64, end: i64) {
+        if let Ok(mut map) = self.cancelled.lock() {
+            let Some(ranges) = map.get_mut(&transfer_key) else {
+                return;
+            };
+            ranges.retain(|&(s, e)| e <= start || s >= end);
+            if ranges.is_empty() {
+                map.remove(&transfer_key);
+            }
         }
-        self.clear_pending(transfer_key);
     }
 
+    /// Windows 取消一段水合：可能等于原 Required 区间，也可能只是其中一部分。
+    fn record_cancel(&self, transfer_key: i64, offset: i64, length: i64) {
+        if length == 0 {
+            return;
+        }
+        let end = if length < 0 {
+            i64::MAX
+        } else {
+            offset.saturating_add(length)
+        };
+        if end <= offset {
+            return;
+        }
+        if let Ok(mut map) = self.cancelled.lock() {
+            map.entry(transfer_key).or_default().push((offset, end));
+        }
+        // 整段都在取消范围内的待办不用再排队心跳了；引擎取到时也会直接跳过。
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.retain(|(key, start, pending_end), _| {
+                !(*key == transfer_key && offset <= *start && *pending_end <= end)
+            });
+        }
+    }
+
+    /// 这条请求是否整段都被取消了？
+    ///
+    /// 只有取消区间覆盖整个（4 KiB 对齐后的）请求区间才算。取消只覆盖一部分时，其余数据
+    /// 可能仍有未完成的 IO，继续取完整块最多多传一点，不会出错。
     #[must_use]
-    pub fn is_cancelled(&self, transfer_key: i64) -> bool {
+    pub fn is_cancelled(&self, job: &FetchJob) -> bool {
+        if job.transfer_key == 0 {
+            return true;
+        }
+        let Some((start, end)) = aligned_fetch_range(job.offset, job.length, job.file_size) else {
+            return false;
+        };
         self.cancelled
             .lock()
-            .map(|set| set.contains(&transfer_key))
+            .map(|map| {
+                map.get(&job.transfer_key).is_some_and(|ranges| {
+                    ranges.iter().any(|&(s, e)| s <= start && e >= end)
+                })
+            })
             .unwrap_or(false)
     }
 }
@@ -152,8 +206,11 @@ unsafe extern "system" fn fetch_data_callback(
             connection_key: info.ConnectionKey.0,
         };
 
-        if let Some((start, end)) = aligned_fetch_range(job.offset, job.length, job.file_size) {
-            state.register_pending(job.connection_key, job.transfer_key, end - start);
+        let aligned = aligned_fetch_range(job.offset, job.length, job.file_size);
+        if let Some((start, end)) = aligned {
+            // transfer_key 会被复用：新请求先清掉与它重叠的旧取消记录。
+            state.clear_cancelled_overlapping(job.transfer_key, start, end);
+            state.register_pending(job.connection_key, job.transfer_key, start, end);
         }
         let transfer_key = job.transfer_key;
         let sent = state
@@ -162,7 +219,9 @@ unsafe extern "system" fn fetch_data_callback(
             .map(|sender| sender.send(CallbackEvent::Fetch(job)).is_ok())
             .unwrap_or(false);
         if !sent {
-            state.clear_pending(transfer_key);
+            if let Some((start, end)) = aligned {
+                state.clear_pending(transfer_key, start, end);
+            }
         }
     }));
 }
@@ -259,19 +318,23 @@ unsafe extern "system" fn dehydrate_completion_callback(
 
 unsafe extern "system" fn cancel_fetch_data_callback(
     info: *const CF_CALLBACK_INFO,
-    _params: *const CF_CALLBACK_PARAMETERS,
+    params: *const CF_CALLBACK_PARAMETERS,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if info.is_null() {
+        if info.is_null() || params.is_null() {
             return;
         }
         let info = unsafe { &*info };
+        let params = unsafe { &*params };
         let context = info.CallbackContext;
         if context.is_null() {
             return;
         }
         let state = unsafe { &*(context as *const CallbackState) };
-        state.cancel(info.TransferKey);
+        // Windows 可能只取消原 Required 区间的一部分；FileOffset/Length 给出不再需要的范围。
+        let cancel = unsafe { params.Anonymous.Cancel };
+        let range = unsafe { cancel.Anonymous.FetchData };
+        state.record_cancel(info.TransferKey, range.FileOffset, range.Length);
     }));
 }
 
@@ -323,7 +386,9 @@ pub fn register_sync_root(root: &Path, version: &str, identity: &[u8]) -> Result
     let policies = CF_SYNC_POLICIES {
         StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
         Hydration: CF_HYDRATION_POLICY {
-            Primary: CF_HYDRATION_POLICY_FULL,
+            // 按需水合：读多少先水合多少；Progressive 会在用户句柄仍打开时继续在后台补齐。
+            // 旧的 Full 注册（读 1 字节也要求整文件）由 WinRT 路径负责升级。
+            Primary: CF_HYDRATION_POLICY_PROGRESSIVE,
             Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
         },
         Population: CF_POPULATION_POLICY {
@@ -338,6 +403,8 @@ pub fn register_sync_root(root: &Path, version: &str, identity: &[u8]) -> Result
     // 已经注册过（上一次运行留下的，或者上一回崩了）：直接沿用。
     // 千万别先 CfUnregisterSyncRoot —— 它会把根里的占位符文件删掉（实测），
     // 然后我们的扫描会把它们当成本地删除通告给对端。
+    // 注意：CFAPI 这条回退路径无法就地升级旧策略；已有 Full 注册要等 WinRT 路径
+    // （Register 同 ID 会刷新注册信息）或手动重建同步根后才会变成 Progressive。
     if is_registered(root) {
         return Ok(());
     }
@@ -437,7 +504,7 @@ pub fn connect_sync_root(root: &Path) -> Result<MountConnection, String> {
 
     let state = Arc::new(CallbackState {
         sender: Mutex::new(sender),
-        cancelled: Mutex::new(HashSet::new()),
+        cancelled: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
         root_relative,
     });
@@ -719,6 +786,72 @@ pub fn is_hydrated(path: &Path) -> bool {
     }
 }
 
+/// 查询占位符当前实际在磁盘上的水合区间 `[start, end)`（启动对账用）。
+///
+/// 只读属性，不会触发水合；`CF_PLACEHOLDER_RANGE_INFO_ONDISK` 是盘上实际存在的字节。
+/// 非占位符会返回错误，空占位符可能返回空区间；调用方都按「没有可恢复区间」处理。
+pub fn placeholder_on_disk_ranges(path: &Path) -> Result<Vec<(i64, i64)>, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    // 文档说只要求 READ_ATTRIBUTES；不要用普通 File::open（GENERIC_READ），
+    // 以免在按需水合策略下意外触发读写路径。
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .open(path)
+        .map_err(|e| format!("打开文件失败：{e}"))?;
+    let handle = HANDLE(file.as_raw_handle());
+
+    const CHUNK: usize = 64;
+    let mut ranges = Vec::new();
+    let mut next_offset: i64 = 0;
+    loop {
+        let mut buffer = [CF_FILE_RANGE::default(); CHUNK];
+        let mut returned: u32 = 0;
+        let result = unsafe {
+            CfGetPlaceholderRangeInfo(
+                handle,
+                CF_PLACEHOLDER_RANGE_INFO_ONDISK,
+                next_offset,
+                -1, // CF_EOF：从 next_offset 到文件末尾
+                buffer.as_mut_ptr().cast::<c_void>(),
+                (buffer.len() * size_of::<CF_FILE_RANGE>()) as u32,
+                Some(&mut returned),
+            )
+        };
+
+        let entries = (returned as usize) / size_of::<CF_FILE_RANGE>();
+        if entries > buffer.len() {
+            return Err(format!("CfGetPlaceholderRangeInfo 返回的区间数不对：{entries}"));
+        }
+        for range in &buffer[..entries] {
+            if range.Length > 0 {
+                ranges.push((range.StartingOffset, range.StartingOffset + range.Length));
+            }
+        }
+
+        match result {
+            Ok(()) => break,
+            Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => {
+                let Some(last) = buffer[..entries].last() else {
+                    return Err("CfGetPlaceholderRangeInfo: ERROR_MORE_DATA 但没有区间".to_owned());
+                };
+                let end = last.StartingOffset + last.Length;
+                if end <= next_offset {
+                    return Err("CfGetPlaceholderRangeInfo: 区间没有向前推进".to_owned());
+                }
+                next_offset = end;
+            }
+            Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => break,
+            Err(e) if e.code() == ERROR_NOT_A_CLOUD_FILE.to_hresult() => {
+                return Err("不是云文件占位符".to_owned());
+            }
+            Err(e) => return Err(format!("CfGetPlaceholderRangeInfo：{e}")),
+        }
+    }
+    Ok(ranges)
+}
+
 /// 用户把它设成「始终保留」了吗？（FILE_ATTRIBUTE_PINNED）
 pub fn is_pinned(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -794,16 +927,28 @@ pub fn pin(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{CallbackEvent, CallbackState};
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::sync::mpsc::{channel, Receiver};
     use std::sync::Mutex;
+    use stc_folder::engine::FetchJob;
+
+    fn job(transfer_key: i64, offset: i64, length: i64, file_size: i64) -> FetchJob {
+        FetchJob {
+            name: "x".to_owned(),
+            offset,
+            length,
+            file_size,
+            transfer_key,
+            connection_key: 7,
+        }
+    }
 
     fn state() -> (CallbackState, Receiver<CallbackEvent>) {
         let (sender, events) = channel();
         (
             CallbackState {
                 sender: Mutex::new(sender),
-                cancelled: Mutex::new(HashSet::new()),
+                cancelled: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
                 root_relative: String::new(),
             },
@@ -814,26 +959,70 @@ mod tests {
     #[test]
     fn queued_fetch_pending_is_cleared_when_started_or_cancelled() {
         let (state, _events) = state();
-        state.register_pending(7, 11, 4096);
-        state.register_pending(7, 12, 8192);
+        state.register_pending(7, 11, 0, 4096);
+        state.register_pending(7, 12, 0, 8192);
         assert_eq!(state.pending.lock().unwrap().len(), 2);
 
         // 引擎取走 → 排队心跳停，由引擎心跳接管。
-        state.clear_pending(11);
-        assert!(!state.pending.lock().unwrap().contains_key(&11));
-        assert!(state.pending.lock().unwrap().contains_key(&12));
+        state.clear_pending(11, 0, 4096);
+        assert!(!state.pending.lock().unwrap().contains_key(&(11, 0, 4096)));
+        assert!(state.pending.lock().unwrap().contains_key(&(12, 0, 8192)));
 
         // Windows 取消 → 也停。
-        state.cancel(12);
+        state.record_cancel(12, 0, 8192);
         assert!(state.pending.lock().unwrap().is_empty());
-        assert!(state.is_cancelled(12));
+        assert!(state.is_cancelled(&job(12, 0, 8192, 8192)));
     }
 
     #[test]
     fn zero_or_negative_total_is_not_queued() {
         let (state, _events) = state();
-        state.register_pending(7, 13, 0);
-        state.register_pending(7, 14, -1);
+        state.register_pending(7, 13, 0, 0);
+        state.register_pending(7, 14, 0, -1);
         assert!(state.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reused_transfer_key_with_a_new_range_is_not_cancelled() {
+        let (state, _events) = state();
+        const FILE: i64 = 33_554_432;
+
+        // 上一轮后台预取在这个 key 上取消了 [16777216+131072, +4096)。
+        state.record_cancel(42, 16_908_288, 4096);
+
+        // 新请求（同一 key、不同区间）不能被旧取消误伤。
+        let new_job = job(42, 131_072, 1_048_576, FILE);
+        assert!(!state.is_cancelled(&new_job));
+
+        // 新 FETCH_DATA 到达时清掉重叠旧取消；这次请求自己的整段取消才生效。
+        state.clear_cancelled_overlapping(42, 131_072, 1_179_648);
+        state.record_cancel(42, 131_072, 1_048_576);
+        assert!(state.is_cancelled(&new_job));
+
+        // 只取消其中一部分：其余数据可能还被别的 I/O 需要，不中止整个请求。
+        state.cancelled.lock().unwrap().clear();
+        state.record_cancel(42, 131_072, 4096);
+        assert!(!state.is_cancelled(&new_job));
+
+        // 旧取消即使还在，同区间的新请求到达时也会清掉它，不会永久毒化 key。
+        state.cancelled.lock().unwrap().clear();
+        state.record_cancel(42, 0, 8192);
+        let same_range = job(42, 0, 8192, FILE);
+        assert!(state.is_cancelled(&same_range));
+        state.clear_cancelled_overlapping(42, 0, 8192);
+        assert!(!state.is_cancelled(&same_range));
+    }
+
+    #[test]
+    fn pending_is_tracked_per_range_for_reused_transfer_keys() {
+        let (state, _events) = state();
+        state.register_pending(7, 42, 0, 4096);
+        state.register_pending(7, 42, 8192, 12288);
+        assert_eq!(state.pending.lock().unwrap().len(), 2);
+
+        state.record_cancel(42, 0, 4096);
+        let pending = state.pending.lock().unwrap();
+        assert!(!pending.contains_key(&(42, 0, 4096)));
+        assert!(pending.contains_key(&(42, 8192, 12288)));
     }
 }

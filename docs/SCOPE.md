@@ -76,10 +76,11 @@
     - 缓存上限 / 驱逐按区间并集字节算，部分水合的文件也能被驱逐；删除、换成目录时清掉账本（之前会留到重启才消失）
     - 验证：loopback 请求 4KB → 账本 131072 B（不是 300000）、上限 200000 不误驱逐、两段区间覆盖后变完整、
       上限 100000 时部分水合可被驱逐、远端删除后账本归零；`HydratedFile` 单测覆盖区间合并 / 裁剪 / 空文件
-    - 现状：WinRT 注册是 `HydrationPolicy::Full`，实测读 4KB 和 `CfHydratePlaceholder(0, 4096)` 都要求整文件
-      `[0..300000)`；区间账本是为 Partial 策略 / 重叠请求准备的。部分水合区间目前只在本次进程内
+    - 现状（2026-12-28）：WinRT 注册是 `HydrationPolicy::Full`，实测读 4KB 和 `CfHydratePlaceholder(0, 4096)` 都要求整文件
+      `[0..300000)`；区间账本是为 Partial 策略 / 重叠请求准备的。部分水合区间当时只在本次进程内
+      （2026-12-29 已切到 Progressive 并支持跨重启恢复，见下）
 
-  - 排队水合心跳：`FETCH_DATA` 回调一进来就在 `CallbackState.pending` 登记（按 transfer_key）；引擎还没取走时
+  - 排队水合心跳：`FETCH_DATA` 回调一进来就在 `CallbackState.pending` 登记（按 transfer_key + 请求区间）；引擎还没取走时
     由后台线程每 10 秒补报一次 `CfReportProviderProgress(done=0)`，`next_fetch` 取走或回调取消时停止
     （之后交给 `serve_fetch` 的等块心跳）。实测：挂起对端，同时读 q1（150000 B）/q2（180000 B）；q1 占住引擎，
     q2 排队期间 7 次「排队水合心跳」，恢复后两个读取都在 ~74.4 秒后成功（都超过 60 秒），文件完整水合；
@@ -98,6 +99,20 @@
     loopback 新增「等满 8 个请求、首块提前落盘、逆序回复」与「哈希失败清理临时文件」测试；真实 A/B（同机同时段，release）：
     256 MiB 5.77 / 4.06 s → 3.31 / 1.87 s（峰值内存 265 → 9.7 MB），1 GiB 12.82 / 14.46 s → 8.54 / 8.72 s
     （峰值内存 1035 → 17.2 MB）；内容 SHA-256 全部一致，总 CPU 基本不变；文件之间仍一次一个；详见 `docs/PERF.md`
+  - 按需水合 Progressive + 启动区间恢复（2026-12-29）：
+    - 注册策略改为 `Progressive`（`CF_HYDRATION_POLICY_PARTIAL` 微软文档标注目前不支持，所以用受支持的 `Progressive`）；
+      旧 `Full` 的 WinRT 注册启动时会检查，先尝试同 ID 重新 `Register` 就地刷新（实测成功、占位符保留），失败才走 WinRT `Unregister` + `Register`。
+    - `PlaceholderHost::on_disk_ranges` + `cfapi::placeholder_on_disk_ranges`：只读属性打开占位符，用
+      `CfGetPlaceholderRangeInfo(CF_PLACEHOLDER_RANGE_INFO_ONDISK)` 分块/续查（处理 `ERROR_MORE_DATA` / `ERROR_HANDLE_EOF` / 非云文件）；
+      `reconcile_startup` 把盘上区间合并进 `HydratedFile` 账本，缓存字节与驱逐都按恢复后的实际区间算。
+    - 修复 `transfer_key` 复用 bug：Windows 会复用同一个 `transfer_key`，以前只按 key 记 `cancelled` 会让旧的
+      `CANCEL_FETCH_DATA` 永久毒化后续同 key 的新请求（实测大范围读取 60 秒超时）；现在取消按 `(transfer_key, 区间)` 记录，
+      只有取消区间完整覆盖请求区间才中止，新 `FETCH_DATA` 到达时清掉重叠旧取消，pending 心跳也按 key + 区间记账。
+    - 真实机验证（Win11 26300、release、Syncthing v2.2.0 loopback、隔离 `stc-prog`）：旧 Full 注册就地升级且占位符不变；
+      读 4 KiB 只发 `[0..4096)` 的 `FETCH_DATA`，交付 128 KiB 块后为部分水合（131072/33554432 B），属性保持 Offline/Recall；
+      重启恢复 131072 B，再读中段只取对应块；32 MiB 冷读 401 ms（约 80 MiB/s，`read.ps1` 的 open/read/close 计时）后属性清除、SHA-256 一致；
+      0.2 MB 上限下部分水合的 `part.bin` 与完整 `big.bin` 均成功驱逐，再读可重新水合并校验一致；PINNED 的 8 MiB 文件主动整文件水合、跳过驱逐、哈希一致。
+    - 限制：Windows 的 `OptionalFileOffset/OptionalLength` 预取提示尚未利用（后台补齐靠平台后续小回调逐页推进）；详见 `docs/PERF.md`
 - [ ] 6. 之后：托盘 UI、发现 / 中继 / QUIC、其他平台
 
 ## 里程碑 5 还没补的
@@ -105,5 +120,3 @@
 - 多条 `FETCH_DATA` 仍按文件串行：2026-12-29 已评估跨文件并发，**未采用**——4×256 MiB 总吞吐没有提升
   （8.69 s/117.8 → 8.42 s/121.6，噪声量级），首/平均延迟反而变差（2.54/4.89/6.92/8.69 s → 全部 ~8.3–8.4 s）；
   单连接吞吐已是瓶颈。若要做公平性/混合大小场景的调度需另设计优先级并验证；详见 `docs/PERF.md`
-- 部分水合区间不跨重启：启动对账仍只按 `is_hydrated` 恢复完整水合；要支持 Partial 策略，需用
-  `CfGetPlaceholderRangeInfo`（`CF_PLACEHOLDER_RANGE_INFO_ONDISK`）把磁盘上的区间恢复进账本

@@ -3,7 +3,7 @@
 > 2026-12-28。release 构建、官方 Syncthing v2.2.0、localhost。测试机是共享桌面（测试时有其它应用占用 CPU），
 > 同一场景多次测量差异明显，所以保留每次的值；结论主要看相对关系与分阶段耗时。
 >
-> **2026-12-28 更新**：占位符水合的请求流水线 + 合并 `CfExecute` 已实现并复测（见文末「优化后复测」）；2026-12-29 又评估了跨文件并发，未采用（见文末「跨文件并发评估」），并把 eager 下载改成流水线 + 流式写盘（见文末「eager 下载优化」）。本页其余内容保留优化前基线。
+> **2026-12-28 更新**：占位符水合的请求流水线 + 合并 `CfExecute` 已实现并复测（见文末「优化后复测」）；2026-12-29 又评估了跨文件并发，未采用（见文末「跨文件并发评估」），把 eager 下载改成流水线 + 流式写盘（见文末「eager 下载优化」），并把占位符策略切到 Progressive 按需水合 + 启动区间恢复（见文末「按需水合（Progressive）实测」）。本页其余内容保留优化前基线。
 
 ## 结论
 
@@ -32,7 +32,7 @@
   1 GiB 文件是 1024 × 1 MiB 块（块大小由 Syncthing 按文件大小选择）。
 - **读取**：.NET `FileStream`，4 MiB 缓冲顺序读到 EOF；`Stopwatch` 覆盖 open/read/close，
   不含 PowerShell 启动和 Add-Type 编译时间。
-- **触发方式**：`HydrationPolicy::Full`，顺序读占位符会让 Windows 发出一次覆盖整文件的
+- **触发方式（当时）**：`HydrationPolicy::Full`，顺序读占位符会让 Windows 发出一次覆盖整文件的
   `FETCH_DATA`（日志中 `[水合] … [0..size)`）。
 - **并发**：4 个独立读取进程用同一个 go 文件做起跑线，实测启动时间差 ≤15 ms；
   结果里记录各自的 start/end ticks，总跨度 = max(end) − min(start)。
@@ -156,7 +156,8 @@ page cache 是热的；真正的持续磁盘吞吐会低于这个值，但足以
 - 仅测 localhost + page cache 热的场景；真实 LAN/WAN 的 RTT 更高，串行等待占比会更大，
   流水线的收益也更可能更大。
 - 只测了占位符水合与 eager 下载；没有测上传/服务对端、扫描、大量小文件、缓存驱逐、冲突处理、多设备。
-- 占位符模式是 `HydrationPolicy::Full`，一次读取对应一次整文件 `FETCH_DATA`；Partial 策略下的行为未测。
+- 占位符模式 2026-12-29 已切到 `Progressive`（按需水合）；本页的旧基准是 `Full` 下测的，整文件 `FETCH_DATA`
+  行为不再代表当前策略，Progressive 的真机验证见文末。
 - 测试机有其它应用负载；绝对值只作为基线，不能当作保证值。
 - 分阶段计时是临时加入的，最终代码已还原；测量使用 release 构建。
 ## 优化后复测（请求流水线 + 合并 `CfExecute`）
@@ -254,3 +255,39 @@ CPU 与正确性：
   提升来自对端等待与校验/写盘重叠，以及不再整文件分配和一次性写；共享桌面下绝对耗时仍有波动（256 MiB B 组明显受负载影响）。
 - 正确性：8 轮（1 GiB ×4、256 MiB ×4）下载文件的 SHA-256 全部与源文件一致，日志无下载失败/校验错误。
 - 仍有限制：文件之间仍是串行（一次一个文件），上传/服务对端方向未做流水线；只测了 localhost。
+
+## 按需水合（Progressive）实测（2026-12-29）
+
+占位符策略从 `Full`（读 1 字节也要求整文件）切到 `Progressive`（读多少先水合多少；句柄打开期间平台继续在后台补其余部分）。
+本节是真实机功能/行为验证，不是受控性能基准；环境同前（Win11 26300、release、Syncthing v2.2.0、localhost）。
+
+实现与修复：
+
+- WinRT 注册与 CFAPI 回退改为 `Progressive`（微软文档标注 `CF_HYDRATION_POLICY_PARTIAL` 目前不支持，所以用受支持的 `Progressive`）。
+  旧 `Full` 的 WinRT 注册在启动时检查；先尝试同 ID 重新 `Register` 就地刷新（实测成功，占位符保留），失败才 WinRT `Unregister` + `Register`。
+- 启动对账新增 `CfGetPlaceholderRangeInfo(CF_PLACEHOLDER_RANGE_INFO_ONDISK)`（`PlaceholderHost::on_disk_ranges`）：
+  对 `is_hydrated` 为 false 的占位符查询实际落盘区间，恢复 `HydratedFile` 区间账本；非占位符/空占位符按未水合处理。
+- 修复 `transfer_key` 复用导致的问题：Windows 会复用同一个 `transfer_key`。原先只按 key 记取消标记，
+  旧的 `CANCEL_FETCH_DATA` 会让后续同 key 的新 `FETCH_DATA` 被当作已取消而不取数（实测大范围读等待 60 秒超时）。
+  现在取消按 `(transfer_key, 区间)` 记录，仅当取消范围完整覆盖请求区间才中止；新回调到达时清掉重叠的旧取消；
+  排队心跳也按 `(transfer_key, 区间)` 记账。新增 winfs 单测覆盖 key 复用与部分取消。
+
+真实机验证（隔离的 `stc-prog` 文件夹：`big.bin` 32 MiB、`part.bin` 8 MiB、`small.bin` 64 KiB；每步都做内容 SHA-256 核对）：
+
+- **旧注册升级**：先用旧的 Full 版 `stc-mount` 注册并建占位符，再用新二进制接管；日志显示就地刷新为 Progressive，
+  占位符和属性保持不变。
+- **部分读**：读 `big.bin` 前 4 KiB，日志只出现 `[水合] big.bin [0..4096)`；交付一个 128 KiB 块后账本为
+  `131072/33554432 B`，文件仍带 Offline + RecallOnDataAccess；关闭句柄后后台预取回调被取消。
+- **重启恢复**：重启后日志 `[对账] 启动时恢复 1 个文件的水合账本（部分水合 1 个，共 131072 B）`；读 16 MiB 处 4 KiB
+  只取对应块，账本变为 262144 B；随后 32 MiB 顺序读完成时文件属性已变回 Archive/ReparsePoint（完整水合），SHA-256 一致。
+- **冷读**：驱逐后从头顺序读 32 MiB，`read.ps1` 计时 401 ms（79.8 MiB/s，单次观测，只计 open/read/close）；内容一致。
+- **驱逐/再水合**：`--cache-mb 0.2` 重启后账本恢复 33,685,504 B（完整 + 部分），日志分别驱逐 `part.bin`（部分 128 KiB）
+  和 `big.bin`（完整）；两者属性回到 Offline/Recall；再读 `part.bin` 4 KiB 成功且哈希一致。
+- **固定**：对 8 MiB 的 `part.bin` 设 PINNED 后，引擎主动 `CfHydratePlaceholder` 完整水合 8 MiB，`pinned=true hydrated=true`，
+  缓存超限时日志「已固定（始终保留），跳过驱逐」，哈希一致。
+
+限制/后续：
+
+- Windows 给的 `OptionalFileOffset/OptionalLength`（“尚未水合的整段区间”提示）目前没有利用；只按 `Required` 范围取块。
+  Progressive 后台补齐靠平台后续小回调逐页推进（每次我们仍按块交付）；顺序读仍很快，但回调数较多，可后续做有上限的预取优化。
+- 多条 `FETCH_DATA` 仍按文件串行（同之前的跨文件并发评估）。

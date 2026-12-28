@@ -190,7 +190,7 @@ fn loopback_modification_beats_deletion() {
 
 // ---------------------------------------------------------------- 占位符模式
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 /// 假的占位符宿主：create_placeholder 建一个同大小的空文件（模仿占位符元数据），
 /// 按 FetchJob 把水合数据收下来。
@@ -204,6 +204,8 @@ struct FakeHost {
     dehydrated: Vec<String>,
     /// 测试开始时哪些文件算“已水合”（引擎重启后按它重建缓存账本）。
     hydrated: Vec<String>,
+    /// 重启后模拟占位符实际落在盘上的区间（引擎用 on_disk_ranges 查询）。
+    on_disk: HashMap<String, Vec<(i64, i64)>>,
     /// 引擎上报过的进度：name → (total, done)。用来检查等慢块时的心跳。
     progress: Vec<(String, i64, i64)>,
 }
@@ -281,6 +283,10 @@ impl PlaceholderHost for FakeHost {
 
     fn is_hydrated(&self, name: &str) -> bool {
         self.hydrated.iter().any(|h| h == name)
+    }
+
+    fn on_disk_ranges(&self, name: &str) -> Option<Vec<(i64, i64)>> {
+        self.on_disk.get(name).cloned()
     }
 
     fn dehydrate(&mut self, name: &str) -> Result<(), String> {
@@ -406,6 +412,7 @@ fn loopback_placeholder_mode_hydrates_on_demand() {
             pinned: Vec::new(),
             dehydrated: Vec::new(),
             hydrated: Vec::new(),
+            on_disk: HashMap::new(),
             progress: Vec::new(),
         };
 
@@ -461,6 +468,7 @@ fn make_cache_host(
         pinned,
         dehydrated: Vec::new(),
         hydrated: Vec::new(),
+        on_disk: HashMap::new(),
         progress: Vec::new(),
     }
 }
@@ -1446,6 +1454,56 @@ fn loopback_remote_delete_forgets_hydration_ledger() {
     assert!(!b.root.join("c.txt").exists());
     assert_eq!(sync.hydrated_bytes(), 0, "远端删除后水合账本要清掉");
     assert!(!sync.is_fully_hydrated("c.txt"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_startup_restores_partial_ranges_and_completes() {
+    let base = temp_base("restore-partial");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(a.root.join("big.bin"), &big).unwrap();
+
+    // 第一轮：只水合第一块（128 KiB），其余仍是占位符。
+    let host = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([fetch_range_job("big.bin", 0, 4096, 300_000)]),
+        Vec::new(),
+    );
+    let (sync, host, report) = placeholder_round_with(&a, &b, host, |_| {});
+    assert_eq!(report.hydrations, 1);
+    assert_eq!(sync.hydrated_bytes(), 131_072);
+    assert!(!sync.is_fully_hydrated("big.bin"));
+    assert!(!host.dehydrated.iter().any(|name| name == "big.bin"));
+
+    // 模拟重启：新宿主 is_hydrated=false，盘上只剩第一块；引擎应从 on_disk_ranges 恢复。
+    let mut host2 = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([fetch_range_job("big.bin", 131_072, 168_928, 300_000)]),
+        Vec::new(),
+    );
+    host2
+        .on_disk
+        .insert("big.bin".to_owned(), vec![(0, 131_072)]);
+    // 占位符是上一轮建的；假宿主用 created 判断“这个文件现在存在”。
+    host2.created.push("big.bin".to_owned());
+    let (sync2, host2, report2) = placeholder_round_with(&a, &b, host2, |_| {});
+    assert_eq!(report2.hydrations, 1);
+    assert_eq!(host2.failed, 0);
+    assert_eq!(
+        sync2.hydrated_bytes(),
+        300_000,
+        "重启后先恢复 [0,131072)，再合并 [131072,300000) 才是完整"
+    );
+    assert!(sync2.is_fully_hydrated("big.bin"));
+    assert_eq!(
+        fs::read(b.root.join("big.bin")).unwrap(),
+        big,
+        "两轮交付的块拼起来应与源文件一致"
+    );
 
     let _ = fs::remove_dir_all(&base);
 }
