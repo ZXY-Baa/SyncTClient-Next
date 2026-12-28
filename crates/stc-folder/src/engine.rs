@@ -54,10 +54,10 @@ pub fn aligned_fetch_range(offset: i64, length: i64, file_size: i64) -> Option<(
     (end > start).then_some((start, end))
 }
 
-/// 水合流水线：同时在途的块请求数上限。
-const FETCH_PIPELINE_DEPTH: usize = 8;
-/// 水合流水线：在途请求的总字节上限（防止大块文件一次占太多内存）。
-const FETCH_PIPELINE_BYTES: i64 = 16 * 1024 * 1024;
+/// 块请求流水线（占位符水合与 eager 下载共用）：同时在途的请求数上限。
+const BLOCK_PIPELINE_DEPTH: usize = 8;
+/// 块请求流水线：在途请求的总字节上限（防止大块文件一次占太多内存）。
+const BLOCK_PIPELINE_BYTES: i64 = 16 * 1024 * 1024;
 /// 水合时一次 `CfExecute(TRANSFER_DATA)` 最多合并多少字节。
 const FETCH_TRANSFER_CHUNK: usize = 4 * 1024 * 1024;
 
@@ -690,13 +690,13 @@ impl FolderSync {
 
                 // 维持窗口：在途数量 / 字节没到上限就继续发下一块。
                 while next_send < block_positions.len()
-                    && outstanding.len() < FETCH_PIPELINE_DEPTH
+                    && outstanding.len() < BLOCK_PIPELINE_DEPTH
                 {
                     let position = block_positions[next_send];
                     let block = &peer_file.blocks[position];
                     let block_bytes = i64::from(block.size);
                     if in_flight_bytes > 0
-                        && in_flight_bytes + block_bytes > FETCH_PIPELINE_BYTES
+                        && in_flight_bytes + block_bytes > BLOCK_PIPELINE_BYTES
                     {
                         break;
                     }
@@ -1364,62 +1364,104 @@ impl FolderSync {
     }
 
     fn download(&mut self, file: &FileInfo) -> Result<(), FolderError> {
-        let total = usize::try_from(file.size)
-            .map_err(|_| FolderError::Data(format!("文件大小不对：{}", file.size)))?;
-        let mut data = vec![0u8; total];
-
+        // 流式写盘按文件顺序写块，块列表必须连续覆盖整个文件。
+        let mut expected_offset: i64 = 0;
         for (position, block) in file.blocks.iter().enumerate() {
-            let id = self.next_request_id;
-            self.next_request_id = self.next_request_id.wrapping_add(1);
-            let request = Request {
-                id,
-                folder: self.folder_id.clone(),
-                name: file.name.clone(),
-                offset: block.offset,
-                size: block.size,
-                hash: block.hash.clone(),
-                from_temporary: false,
-                block_no: i32::try_from(position).unwrap_or(0),
-            };
-            self.conn
-                .write_frame(MessageType::Request, &request.encode_to_vec())?;
-
-            let payload = self.wait_response(id)?;
-            if payload.len() != block.size as usize {
+            if block.offset != expected_offset || block.size < 0 {
                 return Err(FolderError::Data(format!(
-                    "{} 的块 {position}：{} 字节，应为 {}",
-                    file.name,
-                    payload.len(),
-                    block.size
+                    "{} 的块 {position}：偏移 {}、大小 {} 不连续",
+                    file.name, block.offset, block.size
                 )));
             }
-            let digest: [u8; 32] = Sha256::digest(&payload).into();
-            if digest.as_slice() != block.hash.as_slice() {
-                return Err(FolderError::Data(format!(
-                    "{} 的块 {position} 哈希不对",
-                    file.name
-                )));
-            }
-            let start = usize::try_from(block.offset).unwrap_or(0);
-            data[start..start + payload.len()].copy_from_slice(&payload);
+            expected_offset = expected_offset
+                .checked_add(i64::from(block.size))
+                .ok_or_else(|| FolderError::Data(format!("{} 的块大小溢出", file.name)))?;
+        }
+        if expected_offset != file.size {
+            return Err(FolderError::Data(format!(
+                "{} 的块总大小 {expected_offset} 与文件大小 {} 不一致",
+                file.name, file.size
+            )));
         }
 
-        self.write_local(file, &data)
+        let (target, temp) = self.prepare_temp(file)?;
+        if let Err(e) = self.download_into(file, &temp) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e);
+        }
+        if let Err(e) = self.finish_download(file, &target, &temp) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e);
+        }
+        Ok(())
     }
 
-    fn wait_response(&mut self, id: i32) -> Result<Vec<u8>, FolderError> {
-        self.wait_response_with(id, || {})
+    /// 准备目标路径和同目录下的 `.stc-tmp` 临时文件路径。
+    fn prepare_temp(&self, file: &FileInfo) -> Result<(PathBuf, PathBuf), FolderError> {
+        let target = self.local_path(&file.name)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut temp_name = target
+            .file_name()
+            .ok_or_else(|| FolderError::BadPath(file.name.clone()))?
+            .to_os_string();
+        temp_name.push(".stc-tmp");
+        let temp = target.with_file_name(temp_name);
+        Ok((target, temp))
     }
 
-    /// 同 `wait_response`；每轮循环（包括读超时）都先调一次 `on_idle`。
-    /// 水合已经改用 `serve_fetch` 的流水线事件循环；这里留给 eager 下载等同步等待路径。
-    fn wait_response_with<F: FnMut()>(
-        &mut self,
-        id: i32,
-        mut on_idle: F,
-    ) -> Result<Vec<u8>, FolderError> {
+    fn download_into(&mut self, file: &FileInfo, temp: &Path) -> Result<(), FolderError> {
+        let mut out = File::create(temp)?;
+        self.download_blocks(file, &mut out)?;
+        out.flush()?;
+        Ok(())
+    }
+
+    /// 用流水线把文件的所有块要回来，按文件顺序写进 `out`。
+    ///
+    /// 窗口同时限制「在途请求 + 已收到还没写盘的块」的数量和字节数：对端乱序回复时
+    /// 也不会把整文件都攒在内存里，峰值受窗口上限约束。
+    fn download_blocks(&mut self, file: &FileInfo, out: &mut File) -> Result<(), FolderError> {
+        let mut next_send = 0usize;
+        let mut next_write = 0usize;
+        let mut pending_bytes: i64 = 0;
+        let mut outstanding: HashMap<i32, usize> = HashMap::new();
+        let mut received: HashMap<usize, Vec<u8>> = HashMap::new();
+
         loop {
-            on_idle();
+            while next_send < file.blocks.len()
+                && outstanding.len() + received.len() < BLOCK_PIPELINE_DEPTH
+            {
+                let block = &file.blocks[next_send];
+                let block_bytes = i64::from(block.size);
+                if pending_bytes > 0 && pending_bytes + block_bytes > BLOCK_PIPELINE_BYTES {
+                    break;
+                }
+                let id = self.next_request_id;
+                self.next_request_id = self.next_request_id.wrapping_add(1);
+                let request = Request {
+                    id,
+                    folder: self.folder_id.clone(),
+                    name: file.name.clone(),
+                    offset: block.offset,
+                    size: block.size,
+                    hash: block.hash.clone(),
+                    from_temporary: false,
+                    block_no: i32::try_from(next_send).unwrap_or(0),
+                };
+                self.conn
+                    .write_frame(MessageType::Request, &request.encode_to_vec())?;
+                outstanding.insert(id, next_send);
+                pending_bytes += block_bytes;
+                next_send += 1;
+            }
+
+            if next_write == file.blocks.len() && outstanding.is_empty() && received.is_empty() {
+                debug_assert_eq!(pending_bytes, 0);
+                return Ok(());
+            }
+
             let frame = match self.conn.read_frame() {
                 Ok(frame) => frame,
                 Err(TransportError::Io(e))
@@ -1432,24 +1474,50 @@ impl FolderSync {
                 }
                 Err(e) => return Err(e.into()),
             };
+
             match frame.message_type {
                 MessageType::Response => {
                     let response = Response::decode(frame.payload.as_slice())?;
-                    if response.id != id {
+                    let Some(position) = outstanding.remove(&response.id) else {
+                        // 可能是之前失败/超时请求留下的响应。
                         continue;
-                    }
+                    };
                     if response.code != ErrorCode::NoError as i32 {
                         return Err(FolderError::Data(format!(
-                            "对端拒绝请求 {id}：错误码 {}",
-                            response.code
+                            "对端拒绝请求 {}：错误码 {}",
+                            response.id, response.code
                         )));
                     }
-                    return Ok(response.data);
+                    let block = &file.blocks[position];
+                    if response.data.len() != block.size as usize {
+                        return Err(FolderError::Data(format!(
+                            "{} 的块 {position}：{} 字节，应为 {}",
+                            file.name,
+                            response.data.len(),
+                            block.size
+                        )));
+                    }
+                    let digest: [u8; 32] = Sha256::digest(&response.data).into();
+                    if digest.as_slice() != block.hash.as_slice() {
+                        return Err(FolderError::Data(format!(
+                            "{} 的块 {position} 哈希不对",
+                            file.name
+                        )));
+                    }
+                    received.insert(position, response.data);
+
+                    // 按文件顺序把连续到手的块写进临时文件，立刻释放内存。
+                    while let Some(data) = received.remove(&next_write) {
+                        out.write_all(&data)?;
+                        pending_bytes -= data.len() as i64;
+                        next_write += 1;
+                    }
                 }
                 MessageType::Request => self.serve_request(&frame.payload)?,
                 MessageType::Index | MessageType::IndexUpdate => self.handle(&frame)?,
                 MessageType::Ping => {
-                    self.conn.write_frame(MessageType::Ping, &Ping {}.encode_to_vec())?;
+                    self.conn
+                        .write_frame(MessageType::Ping, &Ping {}.encode_to_vec())?;
                 }
                 MessageType::Close => {
                     return Err(FolderError::Other("对端在等回答时关闭了连接".to_owned()));
@@ -1459,38 +1527,26 @@ impl FolderSync {
         }
     }
 
-    fn write_local(&self, file: &FileInfo, data: &[u8]) -> Result<(), FolderError> {
-        let target = self.local_path(&file.name)?;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let mut temp_name = target
-            .file_name()
-            .ok_or_else(|| FolderError::BadPath(file.name.clone()))?
-            .to_os_string();
-        temp_name.push(".stc-tmp");
-        let temp = target.with_file_name(temp_name);
-
-        {
-            let mut out = File::create(&temp)?;
-            out.write_all(data)?;
-            out.flush()?;
-        }
-
+    /// 临时文件写完后：设修改时间、原子改成目标名、更新本地索引。
+    fn finish_download(
+        &self,
+        file: &FileInfo,
+        target: &Path,
+        temp: &Path,
+    ) -> Result<(), FolderError> {
         let when = SystemTime::UNIX_EPOCH
             + Duration::new(
                 u64::try_from(file.modified_s).unwrap_or(0),
                 u32::try_from(file.modified_ns.max(0)).unwrap_or(0),
             );
         {
-            let handle = std::fs::OpenOptions::new().write(true).open(&temp)?;
+            let handle = std::fs::OpenOptions::new().write(true).open(temp)?;
             handle.set_modified(when)?;
         }
 
-        std::fs::rename(&temp, &target)?;
+        std::fs::rename(temp, target)?;
 
-        let meta = std::fs::metadata(&target)?;
+        let meta = std::fs::metadata(target)?;
         let (modified_s, modified_ns) = scan::split_time(meta.modified().unwrap_or(when));
         let mut local = file.clone();
         local.sequence = 0;

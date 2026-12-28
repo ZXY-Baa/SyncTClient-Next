@@ -1018,6 +1018,287 @@ fn loopback_fetch_pipeline_flushes_large_file_in_chunks() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn loopback_eager_download_pipelines_and_streams_to_temp_file() {
+    use prost::Message;
+    use sha2::{Digest, Sha256};
+    use stc_protocol::messages::{
+        BlockInfo, Close, ClusterConfig, ErrorCode, FileInfoType, Folder, FolderType, Index,
+        MessageType, Request, Response,
+    };
+    use std::time::Instant;
+
+    const BLOCK: usize = 4096;
+    const BLOCKS: usize = 10;
+
+    let base = temp_base("eager-pipeline");
+    let b = make_side(&base, "b");
+    let fake = DeviceIdentity::generate().unwrap();
+    let fake_id = fake.device_id();
+
+    let data: Vec<u8> = (0..(BLOCK * BLOCKS) as u32)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let len = data.len() as i64;
+    let file = FileInfo {
+        name: "stream.bin".to_owned(),
+        size: len,
+        modified_s: 1_700_000_000,
+        modified_by: 1,
+        sequence: 1,
+        blocks: (0..BLOCKS)
+            .map(|block| BlockInfo {
+                hash: Sha256::digest(&data[block * BLOCK..(block + 1) * BLOCK]).to_vec(),
+                offset: (block * BLOCK) as i64,
+                size: BLOCK as i32,
+            })
+            .collect(),
+        r#type: FileInfoType::File as i32,
+        block_size: BLOCK as i32,
+        no_permissions: true,
+        ..Default::default()
+    };
+    let index = Index {
+        folder: FOLDER.to_owned(),
+        files: vec![file],
+        last_sequence: 1,
+    };
+    let cluster = ClusterConfig {
+        folders: vec![Folder {
+            id: FOLDER.to_owned(),
+            label: "eager-pipeline".to_owned(),
+            r#type: FolderType::SendReceive as i32,
+            ..Default::default()
+        }],
+        secondary: false,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let b_id = b.identity.clone();
+    let b_root = b.root.clone();
+    let peer_data = data.clone();
+    let peer = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut conn = accept(tcp, &fake, Some(b_id.device_id())).unwrap();
+        conn.set_read_timeout(Duration::from_secs(5)).unwrap();
+        let _ = conn.read_cluster_config().unwrap();
+        conn.send_cluster_config(&cluster).unwrap();
+        conn.write_frame(MessageType::Index, &index.encode_to_vec())
+            .unwrap();
+
+        let response_for = |request: &Request| {
+            let start = usize::try_from(request.offset).unwrap();
+            Response {
+                id: request.id,
+                data: peer_data[start..start + BLOCK].to_vec(),
+                code: ErrorCode::NoError as i32,
+            }
+        };
+
+        // 先收 8 个 Request（窗口深度）再回复；逐块同步的引擎会在这里超时。
+        let mut first = Vec::new();
+        while first.len() < 8 {
+            let frame = conn.read_frame().expect("等 Request 超时");
+            if frame.message_type == MessageType::Request {
+                first.push(Request::decode(frame.payload.as_slice()).unwrap());
+            }
+        }
+        assert!(first.iter().all(|r| r.name == "stream.bin"));
+
+        // 只回第 0 块：它应马上被写进临时文件，而不是等整个文件下完。
+        let zero = first.iter().find(|r| r.offset == 0).unwrap();
+        conn.write_frame(MessageType::Response, &response_for(zero).encode_to_vec())
+            .unwrap();
+        let temp = b_root.join("stream.bin.stc-tmp");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut streamed = 0u64;
+        while Instant::now() < deadline {
+            if let Ok(meta) = fs::metadata(&temp) {
+                streamed = meta.len();
+                if streamed == BLOCK as u64 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            streamed, BLOCK as u64,
+            "第一个块应在整个文件下完前流式写入临时文件"
+        );
+
+        // 其余 7 块逆序回复：引擎按文件顺序重组写盘，并继续补发后面的请求。
+        for request in first.iter().rev() {
+            if request.offset != 0 {
+                conn.write_frame(
+                    MessageType::Response,
+                    &response_for(request).encode_to_vec(),
+                )
+                .unwrap();
+            }
+        }
+
+        // 窗口释放后还差第 8、9 块，收齐后逆序回复。
+        let mut rest = Vec::new();
+        while rest.len() < 2 {
+            let frame = conn.read_frame().expect("等剩余 Request 超时");
+            if frame.message_type == MessageType::Request {
+                rest.push(Request::decode(frame.payload.as_slice()).unwrap());
+            }
+        }
+        for request in rest.iter().rev() {
+            conn.write_frame(
+                MessageType::Response,
+                &response_for(request).encode_to_vec(),
+            )
+            .unwrap();
+        }
+
+        thread::sleep(Duration::from_millis(100));
+        conn.write_frame(
+            MessageType::Close,
+            &Close {
+                reason: "eager pipeline peer done".to_owned(),
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let conn = connect(&addr, &b.identity, Some(fake_id)).unwrap();
+    let store = IndexStore::open(&b.dir.join("index.db")).unwrap();
+    let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &b.root, b.identity.device_id());
+    let report = sync.run(Duration::from_secs(5)).unwrap();
+    peer.join().unwrap();
+
+    assert_eq!(report.downloaded, 1);
+    assert_eq!(fs::read(b.root.join("stream.bin")).unwrap(), data);
+    assert!(
+        !b.root.join("stream.bin.stc-tmp").exists(),
+        "下载完成后不应留下临时文件"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_eager_download_failure_cleans_temp_file() {
+    use prost::Message;
+    use sha2::{Digest, Sha256};
+    use stc_protocol::messages::{
+        BlockInfo, Close, ClusterConfig, ErrorCode, FileInfoType, Folder, FolderType, Index,
+        MessageType, Request, Response,
+    };
+
+    const BLOCK: usize = 4096;
+    const BLOCKS: usize = 2;
+
+    let base = temp_base("eager-failure");
+    let b = make_side(&base, "b");
+    let fake = DeviceIdentity::generate().unwrap();
+    let fake_id = fake.device_id();
+
+    let data: Vec<u8> = (0..(BLOCK * BLOCKS) as u32)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let len = data.len() as i64;
+    let file = FileInfo {
+        name: "broken.bin".to_owned(),
+        size: len,
+        modified_s: 1_700_000_000,
+        modified_by: 1,
+        sequence: 1,
+        blocks: (0..BLOCKS)
+            .map(|block| BlockInfo {
+                hash: Sha256::digest(&data[block * BLOCK..(block + 1) * BLOCK]).to_vec(),
+                offset: (block * BLOCK) as i64,
+                size: BLOCK as i32,
+            })
+            .collect(),
+        r#type: FileInfoType::File as i32,
+        block_size: BLOCK as i32,
+        no_permissions: true,
+        ..Default::default()
+    };
+    let index = Index {
+        folder: FOLDER.to_owned(),
+        files: vec![file],
+        last_sequence: 1,
+    };
+    let cluster = ClusterConfig {
+        folders: vec![Folder {
+            id: FOLDER.to_owned(),
+            label: "eager-failure".to_owned(),
+            r#type: FolderType::SendReceive as i32,
+            ..Default::default()
+        }],
+        secondary: false,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let b_id = b.identity.clone();
+    let peer = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut conn = accept(tcp, &fake, Some(b_id.device_id())).unwrap();
+        conn.set_read_timeout(Duration::from_secs(5)).unwrap();
+        let _ = conn.read_cluster_config().unwrap();
+        conn.send_cluster_config(&cluster).unwrap();
+        conn.write_frame(MessageType::Index, &index.encode_to_vec())
+            .unwrap();
+
+        // 读第一个 Request，回一个长度对但内容错的块。
+        let request = loop {
+            let frame = conn.read_frame().expect("等 Request 超时");
+            if frame.message_type == MessageType::Request {
+                break Request::decode(frame.payload.as_slice()).unwrap();
+            }
+        };
+        let response = Response {
+            id: request.id,
+            data: vec![0xAB; request.size as usize],
+            code: ErrorCode::NoError as i32,
+        };
+        conn.write_frame(MessageType::Response, &response.encode_to_vec())
+            .unwrap();
+
+        thread::sleep(Duration::from_millis(100));
+        conn.write_frame(
+            MessageType::Close,
+            &Close {
+                reason: "eager failure peer done".to_owned(),
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let conn = connect(&addr, &b.identity, Some(fake_id)).unwrap();
+    let store = IndexStore::open(&b.dir.join("index.db")).unwrap();
+    let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &b.root, b.identity.device_id());
+    let report = sync.run(Duration::from_secs(5)).unwrap();
+    peer.join().unwrap();
+
+    assert_eq!(report.downloaded, 0, "校验失败的下载不应计入成功");
+    assert!(
+        !b.root.join("broken.bin").exists(),
+        "失败的下载不应出现目标文件"
+    );
+    assert!(
+        !b.root.join("broken.bin.stc-tmp").exists(),
+        "失败后应清理临时文件"
+    );
+    let leftovers: Vec<_> = fs::read_dir(&b.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(leftovers.is_empty(), "本地目录不应有残留：{leftovers:?}");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
 // ---------------------------------------------------------------- 部分水合
 
 #[test]
