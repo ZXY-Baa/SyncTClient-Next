@@ -117,6 +117,26 @@ impl PlaceholderHost for CfHost {
         }
     }
 
+    fn placeholder_info(&self, name: &str) -> Option<(String, bool)> {
+        let path = self.path_of(name);
+        let identity = cfapi::placeholder_file_identity(&path)?;
+        Some((identity, cfapi::is_hydrated(&path)))
+    }
+
+    fn update_placeholder_identity(&self, name: &str) -> Result<(), String> {
+        cfapi::update_placeholder_identity(&self.path_of(name), name)
+    }
+
+    fn adopt_after_upload(&self, name: &str) -> Result<bool, String> {
+        let path = self.path_of(name);
+        if cfapi::placeholder_file_identity(&path).is_some() {
+            cfapi::set_in_sync(&path)?;
+        } else {
+            cfapi::convert_to_placeholder(&path, name)?;
+        }
+        Ok(true)
+    }
+
     fn is_pinned(&self, name: &str) -> bool {
         cfapi::is_pinned(&self.path_of(name))
     }

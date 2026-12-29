@@ -198,7 +198,7 @@ unsafe extern "system" fn fetch_data_callback(
 
         let fetch = unsafe { params.Anonymous.FetchData };
         let job = FetchJob {
-            name: unsafe { file_identity_name(info) },
+            name: unsafe { callback_relative_name(state, info) },
             offset: fetch.RequiredFileOffset,
             length: fetch.RequiredLength,
             file_size: info.FileSize,
@@ -261,6 +261,16 @@ fn relative_from_normalized(state: &CallbackState, normalized: PCWSTR) -> String
     rest.trim_start_matches('\\').replace('\\', "/")
 }
 
+/// 回调里取当前相对路径：优先用平台给的 `NormalizedPath`（占位符改名/移动后也是当前路径），
+/// 取不到时再退回我们自己写进 FileIdentity 的相对路径。
+unsafe fn callback_relative_name(state: &CallbackState, info: &CF_CALLBACK_INFO) -> String {
+    let from_path = relative_from_normalized(state, info.NormalizedPath);
+    if !from_path.is_empty() {
+        return from_path;
+    }
+    unsafe { file_identity_name(info) }
+}
+
 /// 用户（资源管理器「释放空间」）要求脱水：**必须马上确认**，否则 60 秒后失败。
 unsafe extern "system" fn dehydrate_callback(
     info: *const CF_CALLBACK_INFO,
@@ -282,10 +292,7 @@ unsafe extern "system" fn dehydrate_callback(
             return;
         }
         let state = unsafe { &*(context as *const CallbackState) };
-        let mut name = unsafe { file_identity_name(info) };
-        if name.is_empty() {
-            name = relative_from_normalized(state, info.NormalizedPath);
-        }
+        let name = unsafe { callback_relative_name(state, info) };
         if let Ok(sender) = state.sender.lock() {
             let _ = sender.send(CallbackEvent::DehydrateRequested { name });
         }
@@ -306,10 +313,7 @@ unsafe extern "system" fn dehydrate_completion_callback(
             return;
         }
         let state = unsafe { &*(context as *const CallbackState) };
-        let mut name = unsafe { file_identity_name(info) };
-        if name.is_empty() {
-            name = relative_from_normalized(state, info.NormalizedPath);
-        }
+        let name = unsafe { callback_relative_name(state, info) };
         if let Ok(sender) = state.sender.lock() {
             let _ = sender.send(CallbackEvent::Dehydrated { name });
         }
@@ -831,7 +835,18 @@ pub fn placeholder_on_disk_ranges(path: &Path) -> Result<Vec<(i64, i64)>, String
         }
 
         match result {
-            Ok(()) => break,
+            Ok(()) => {
+                let Some(last) = buffer[..entries].last() else {
+                    break;
+                };
+                let end = last.StartingOffset + last.Length;
+                if end <= next_offset {
+                    break;
+                }
+                // 成功不代表已经到文件末尾：继续从上一段结束处往后查，直到
+                // 没有更多区间（下一次会返回空或 ERROR_HANDLE_EOF）。
+                next_offset = end;
+            }
             Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => {
                 let Some(last) = buffer[..entries].last() else {
                     return Err("CfGetPlaceholderRangeInfo: ERROR_MORE_DATA 但没有区间".to_owned());
@@ -850,6 +865,133 @@ pub fn placeholder_on_disk_ranges(path: &Path) -> Result<Vec<(i64, i64)>, String
         }
     }
     Ok(ranges)
+}
+
+/// 读取占位符 `FileIdentity` 里存的相对路径（创建时写进去的 UTF-16）。
+///
+/// 不是占位符或读不到返回 `None`。用于扫描前的本地改名对账：Windows 在占位符改名后
+/// 不会自动改这个 blob，我们据此判断“新名字其实来自旧名字”。
+pub fn placeholder_file_identity(path: &Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .open(path)
+        .ok()?;
+    let handle = HANDLE(file.as_raw_handle());
+    let header = size_of::<CF_PLACEHOLDER_STANDARD_INFO>();
+    let mut data = vec![0u8; header + 4096];
+    let mut returned = 0u32;
+    let result = unsafe {
+        CfGetPlaceholderInfo(
+            handle,
+            CF_PLACEHOLDER_INFO_STANDARD,
+            data.as_mut_ptr().cast::<c_void>(),
+            data.len() as u32,
+            Some(&mut returned),
+        )
+    };
+    if result.is_err() {
+        return None;
+    }
+    let returned = returned as usize;
+    if returned < header || returned > data.len() {
+        return None;
+    }
+    let info = unsafe { &*(data.as_ptr() as *const CF_PLACEHOLDER_STANDARD_INFO) };
+    let length = info.FileIdentityLength as usize;
+    if length == 0 {
+        return Some(String::new());
+    }
+    let base = std::ptr::addr_of!(info.FileIdentity) as *const u8;
+    let offset = unsafe { base.offset_from(data.as_ptr()) };
+    if offset < 0 || offset as usize + length > returned {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(base, length) };
+    let mut units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// 占位符改名/移动后，把它的 `FileIdentity` 更新为当前相对路径。
+///
+/// 不改内容、不脱水；只更新身份 blob。需要句柄有写数据权限。
+pub fn update_placeholder_identity(path: &Path, identity: &str) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("打开文件失败：{e}"))?;
+    let handle = HANDLE(file.as_raw_handle());
+    let identity_w = wide(identity);
+    unsafe {
+        CfUpdatePlaceholder(
+            handle,
+            None,
+            Some(identity_w.as_ptr().cast::<c_void>()),
+            (identity_w.len() * 2) as u32,
+            None,
+            CF_UPDATE_FLAG_NONE,
+            None,
+            None,
+        )
+    }
+    .map_err(|e| format!("CfUpdatePlaceholder：{e}"))
+}
+
+/// 本地新文件上传完成、对端已经确认后：转成**已水合占位符**。
+///
+/// 只转换、不脱水（不带 `CF_CONVERT_FLAG_DEHYDRATE`），本地内容原样保留；
+/// 标成 in-sync，FileIdentity 写入相对路径。之后用户可以「释放空间」或由缓存策略
+/// 选择性释放，默认不会自动清掉。
+pub fn convert_to_placeholder(path: &Path, identity: &str) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("打开文件失败：{e}"))?;
+    let handle = HANDLE(file.as_raw_handle());
+    let identity_w = wide(identity);
+    unsafe {
+        CfConvertToPlaceholder(
+            handle,
+            Some(identity_w.as_ptr().cast::<c_void>()),
+            (identity_w.len() * 2) as u32,
+            CF_CONVERT_FLAG_MARK_IN_SYNC,
+            None,
+            None,
+        )
+    }
+    .map_err(|e| format!("CfConvertToPlaceholder：{e}"))
+}
+
+/// 占位符在本地修改、上传完成且对端确认后：把 in-sync 标回来（不脱水、不改 pin）。
+pub fn set_in_sync(path: &Path) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("打开文件失败：{e}"))?;
+    let handle = HANDLE(file.as_raw_handle());
+    unsafe {
+        CfSetInSyncState(
+            handle,
+            CF_IN_SYNC_STATE_IN_SYNC,
+            CF_SET_IN_SYNC_FLAG_NONE,
+            None,
+        )
+    }
+    .map_err(|e| format!("CfSetInSyncState：{e}"))
 }
 
 /// 用户把它设成「始终保留」了吗？（FILE_ATTRIBUTE_PINNED）

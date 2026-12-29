@@ -113,6 +113,24 @@
       重启恢复 131072 B，再读中段只取对应块；32 MiB 冷读 401 ms（约 80 MiB/s，`read.ps1` 的 open/read/close 计时）后属性清除、SHA-256 一致；
       0.2 MB 上限下部分水合的 `part.bin` 与完整 `big.bin` 均成功驱逐，再读可重新水合并校验一致；PINNED 的 8 MiB 文件主动整文件水合、跳过驱逐、哈希一致。
     - 限制：Windows 的 `OptionalFileOffset/OptionalLength` 预取提示尚未利用（后台补齐靠平台后续小回调逐页推进）；详见 `docs/PERF.md`
+  - 占位符改名/移动 + 上传完成纳管（2026-12-30）：
+    - 修掉“扫描读占位符 → 自锁”：`scan_with_skip_and_probe` 对未完整水合的占位符不读内容；扫描前
+      `reconcile_placeholder_renames` 用 `FileIdentity` 找旧名，迁移本地索引 / 水合账本 / 辅助状态并生成
+      「旧名删除 + 新名新增」（复用旧块列表，不读占位符内容）；回调优先用 `NormalizedPath` 解析当前路径，
+      并把 FileIdentity 更新为新路径；占位符模式下收到对端块请求前先检查，未完整水合返回 `NoSuchFile`，避免引擎线程自锁。
+    - `CfGetPlaceholderRangeInfo` 查询继续到没有新区间 / EOF，支持多段不连续区间；启动恢复按实际盘上区间。
+    - 上传完成后纳管：等对端确认版本（复用 `eviction_proof`）后，本地新文件用
+      `CfConvertToPlaceholder(MARK_IN_SYNC)` 转成**已水合占位符**（不脱水、内容保留），本地修改过的占位符用
+      `CfSetInSyncState(IN_SYNC)` 标回；同时记入水合账本。**默认不自动释放**，只有用户「释放空间」(UNPINNED)
+      或显式设置缓存上限时才脱水。
+    - 真机验证（Win11 / Syncthing v2.2.0 / 隔离 `stc-ren2`）：部分水合占位符改名
+      `[改名] big.bin → big-renamed.bin` 不再自锁、远端识别改名、改名后读 1 MiB 区间成功；
+      二次改名 `big-renamed → big-final` 成功（FileIdentity 已更新）；重启恢复账本；完整水合占位符改名成功。
+      本地新建 2 MiB 文件上传后 `[纳管] … 转为已水合占位符`，属性保持 `Archive, ReparsePoint`、8 秒无自动驱逐；
+      模拟 UNPINNED 后 `[缓存] 驱逐 local-upload.bin`，再读 4 KiB 按需水合、哈希一致；本地修改已纳管占位符上传后
+      日志 `占位符已标回 in-sync`，与远端哈希一致。
+    - 限制：整目录改名（其中含占位符）未单独验证；Progressive 后台预取的多余块平台可能丢弃，进程内账本会高估，
+      重启按 ON_DISK 校准，后续可在每次水合后按 ON_DISK 区间刷新账本。
 - [ ] 6. 之后：托盘 UI、发现 / 中继 / QUIC、其他平台
 
 ## 里程碑 5 还没补的
@@ -120,3 +138,5 @@
 - 多条 `FETCH_DATA` 仍按文件串行：2026-12-29 已评估跨文件并发，**未采用**——4×256 MiB 总吞吐没有提升
   （8.69 s/117.8 → 8.42 s/121.6，噪声量级），首/平均延迟反而变差（2.54/4.89/6.92/8.69 s → 全部 ~8.3–8.4 s）；
   单连接吞吐已是瓶颈。若要做公平性/混合大小场景的调度需另设计优先级并验证；详见 `docs/PERF.md`
+- Progressive 下进程内水合账本可能把平台随后丢弃的后台预取块算进去（重启已按 ON_DISK 校准）；
+  后续可在每次水合后按 ON_DISK 区间刷新；整目录改名（含占位符）也还没有单独验证

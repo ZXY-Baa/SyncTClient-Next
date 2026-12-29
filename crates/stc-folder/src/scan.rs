@@ -15,7 +15,7 @@ use crate::store::IndexStore;
 
 /// 扫描 `root`，把变化写进 `store`，返回变了的东西（按序号升序）。
 pub fn scan(root: &Path, store: &IndexStore, own: DeviceId) -> Result<Vec<FileInfo>, FolderError> {
-    scan_with_skip(root, store, own, &HashSet::new())
+    scan_with_skip_and_probe(root, store, own, &HashSet::new(), &|_| None)
 }
 
 /// 同 `scan`；但 `skip_deletion` 里的名字即使磁盘上不在也不算删除
@@ -25,6 +25,25 @@ pub fn scan_with_skip(
     store: &IndexStore,
     own: DeviceId,
     skip_deletion: &HashSet<String>,
+) -> Result<Vec<FileInfo>, FolderError> {
+    scan_with_skip_and_probe(root, store, own, skip_deletion, &|_| None)
+}
+
+/// 同 `scan_with_skip`；另外允许调用方对“要读内容才知道有没有变化”的文件做一次探测。
+///
+/// `probe(name)` 返回：
+/// - `Some(false)`：这是**未完整水合**的占位符 —— 不能读它的内容，否则会触发
+///   `FETCH_DATA`；而扫描跑在引擎线程里，水合回调也要引擎线程处理，会自锁。
+/// - `Some(true)`：完整水合的占位符（内容都在本地，可以安全读，比如本地修改）。
+/// - `None`：普通本地文件。
+///
+/// 占位符改名/移动由引擎在扫描前用 FileIdentity 对账处理；这里只负责不踩水合。
+pub fn scan_with_skip_and_probe(
+    root: &Path,
+    store: &IndexStore,
+    own: DeviceId,
+    skip_deletion: &HashSet<String>,
+    probe: &dyn Fn(&str) -> Option<bool>,
 ) -> Result<Vec<FileInfo>, FolderError> {
     let mut changed = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -76,6 +95,11 @@ pub fn scan_with_skip(
             {
                 continue;
             }
+        }
+
+        if probe(&name) == Some(false) {
+            // 未完整水合的占位符：不读内容（见函数文档）。
+            continue;
         }
 
         let reader = File::open(&path)?;
@@ -149,6 +173,15 @@ pub fn scan_with_skip(
 
     changed.sort_by_key(|f| f.sequence);
     Ok(changed)
+}
+
+/// 列出同步根下的文件相对路径（和扫描一样跳过 `.stfolder` / `.stversions`）。
+pub fn list_file_names(root: &Path) -> Result<Vec<String>, FolderError> {
+    Ok(walk(root)?
+        .into_iter()
+        .filter(|(_, _, is_dir)| !*is_dir)
+        .map(|(name, _, _)| name)
+        .collect())
 }
 
 fn previous_version(known: &Option<FileInfo>, store: &IndexStore, name: &str) -> Option<VersionVector> {
@@ -282,5 +315,26 @@ mod tests {
         assert_eq!(changed.len(), 1);
         assert!(changed[0].deleted);
         assert_eq!(changed[0].name, "sub/c.txt");
+    }
+
+    #[test]
+    fn probe_skips_unhydrated_placeholder_content() {
+        let dir = temp_dir("probe");
+        let root = dir.join("root");
+        let store = IndexStore::open(&dir.join("index.db")).unwrap();
+        let own = DeviceId::from_bytes([7u8; 32]);
+
+        std::fs::write(root.join("p.txt"), b"placeholder-content").unwrap();
+        let is_placeholder = |name: &str| (name == "p.txt").then_some(false);
+        let changed =
+            scan_with_skip_and_probe(&root, &store, own, &HashSet::new(), &is_placeholder).unwrap();
+        assert!(changed.is_empty(), "未完整水合的占位符不应被读取/通告");
+        assert!(store.local("p.txt").unwrap().is_none());
+
+        // 完整水合的占位符内容都在本地，可以安全读（例如本地修改）。
+        let changed =
+            scan_with_skip_and_probe(&root, &store, own, &HashSet::new(), &|_| Some(true)).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].name, "p.txt");
     }
 }

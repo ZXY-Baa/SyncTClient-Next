@@ -39,6 +39,10 @@ cargo run -p stc-winfs --bin stc-mount -- --addr 127.0.0.1:22000 --dir <身份�
 挂上之后窗口里的文件是占位符（`Offline` / `RecallOnDataAccess` 属性）；第一次读它才向对端
 `Request` 块，校验后 `CfExecute(TRANSFER_DATA)` 交给 Windows。
 
+在挂载目录里**新建/修改**的文件，等对端确认收到这个版本后会纳管为**已水合占位符**：内容继续留在本地、
+默认不释放；想省空间时用「释放空间」或设 `--cache-mb`。占位符在 Explorer 里改名/移动也会跟着同步
+（FileIdentity 会更新为当前相对路径；未完整水合的占位符不会被扫描读取）。
+
 `--cache-mb N` 设缓存上限：超了就从最久没水合的开始脱水（先过驱逐证明）。`stc-pin <路径> pin|unpin|status`
 用来设/查「始终保留」——固定住的文件不会被驱逐。同步根的注册跨重启保留，退出只断开连接。
 

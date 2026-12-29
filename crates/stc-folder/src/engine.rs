@@ -90,6 +90,27 @@ pub trait PlaceholderHost {
         None
     }
 
+    /// 文件是占位符时返回 `(FileIdentity 里存的相对路径, 是否完整水合)`；普通文件返回 `None`。
+    ///
+    /// 引擎在扫描前用它识别本地改名/移动，扫描时用它避免读取未完整水合的占位符
+    /// （读取会触发 `FETCH_DATA`，和引擎线程形成自锁）。
+    fn placeholder_info(&self, _name: &str) -> Option<(String, bool)> {
+        None
+    }
+
+    /// 占位符改名/移动后，把它在 Windows 侧的 FileIdentity 更新为当前相对路径。
+    fn update_placeholder_identity(&self, _name: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// 本地新建/修改的文件上传完成、对端确认后纳管：
+    /// 普通文件转成**已水合占位符**（内容保留，不脱水）；已经是占位符的标回 in-sync。
+    ///
+    /// 返回 `true` 表示确实处理了；默认不支持（测试宿主）返回 `false`。
+    fn adopt_after_upload(&self, _name: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// 用户把这个文件设成「始终保留」了吗？
     fn is_pinned(&self, _name: &str) -> bool {
         false
@@ -245,6 +266,12 @@ pub struct FolderSync {
     replace_in_flight: HashSet<String>,
     /// 换版本前是「始终保留」的：新占位符建好后把 pin 恢复。
     replace_restore_pin: HashSet<String>,
+    /// 本地新建/修改、等对端确认版本后再纳管为已水合占位符的文件。
+    manage_pending: HashSet<String>,
+    /// 纳管失败后的重试时间。
+    manage_retry: HashMap<String, Instant>,
+    /// 下一次循环是否检查待纳管队列（由扫描变化或对端索引更新触发，避免每轮全量重查）。
+    manage_check: bool,
 }
 
 impl FolderSync {
@@ -283,6 +310,9 @@ impl FolderSync {
             placeholder_retry: Vec::new(),
             replace_in_flight: HashSet::new(),
             replace_restore_pin: HashSet::new(),
+            manage_pending: HashSet::new(),
+            manage_retry: HashMap::new(),
+            manage_check: false,
         }
     }
 
@@ -327,17 +357,37 @@ impl FolderSync {
     }
 
     /// 握手之后、进入循环之前：读超时、扫本地、ClusterConfig、首包 Index。
-    fn begin(&mut self, timeout: Duration) -> Result<(), FolderError> {
+    fn begin(
+        &mut self,
+        timeout: Duration,
+        host: Option<&dyn PlaceholderHost>,
+    ) -> Result<(), FolderError> {
         // 读超时调短：超时不是错误，是看一眼本地有没有变化的时机。
         let _ = self.conn.set_read_timeout(timeout);
 
+        // 0. 占位符改名/移动对账：先迁移本地索引/账本，扫描时就不会把新名字
+        //    当成新文件去读内容（未完整水合的占位符一读就会触发水合 → 自锁）。
+        let renames = match host {
+            Some(host) => self.reconcile_placeholder_renames(host)?,
+            None => Vec::new(),
+        };
+
         // 1. 扫一遍本地（新建的条目拿序号）
-        let initial = scan::scan(&self.root, &self.store, self.own)?;
+        let initial = match host {
+            Some(host) => scan::scan_with_skip_and_probe(
+                &self.root,
+                &self.store,
+                self.own,
+                &HashSet::new(),
+                &|name| host.placeholder_info(name).map(|(_, hydrated)| hydrated),
+            )?,
+            None => scan::scan(&self.root, &self.store, self.own)?,
+        };
         let our_index_id = self.store.index_id()?;
         let our_max = self.store.last_sequence()?;
         println!(
             "[扫描] {} 个本地变化，索引 ID {our_index_id}，最大序号 {our_max}",
-            initial.len()
+            initial.len() + renames.len()
         );
 
         // 2. 先发我们的 ClusterConfig —— 两边都先发再读，不互相等。
@@ -392,7 +442,7 @@ impl FolderSync {
 
     /// 握手之后的整段流程。
     pub fn run(&mut self, duration: Duration) -> Result<SyncReport, FolderError> {
-        self.begin(Duration::from_millis(1000))?;
+        self.begin(Duration::from_millis(1000), None)?;
 
         // 5. 事件循环
         let started = Instant::now();
@@ -411,7 +461,7 @@ impl FolderSync {
                         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                     ) =>
                 {
-                    self.tick()?;
+                    self.tick(None)?;
                     if started.elapsed() >= duration {
                         break;
                     }
@@ -453,8 +503,9 @@ impl FolderSync {
         poll_timeout: Duration,
         duration: Option<Duration>,
     ) -> Result<SyncReport, FolderError> {
-        self.begin(poll_timeout)?;
+        self.begin(poll_timeout, Some(host))?;
         self.reconcile_startup(host);
+        self.seed_manage_pending(host)?;
         let started = Instant::now();
         let mut last_scan = Instant::now();
 
@@ -469,15 +520,23 @@ impl FolderSync {
             // 每 5 秒兜底扫一次，防漏事件。
             let dirty = host.take_fs_dirty();
             if dirty || last_scan.elapsed() >= Duration::from_secs(5) {
-                self.tick()?;
+                self.tick(Some(host))?;
                 self.hydrate_pinned(host)?;
                 last_scan = Instant::now();
+            }
+            if self.manage_check {
+                self.manage_check = false;
+                self.process_manage_pending(host)?;
             }
             self.evict_if_needed(host, dirty)?;
 
             match self.conn.read_frame() {
                 Ok(frame) => {
-                    self.handle(&frame)?;
+                    if frame.message_type == MessageType::Request {
+                        self.serve_request_mount(&frame.payload, host)?;
+                    } else {
+                        self.handle(&frame)?;
+                    }
                     if self.closing {
                         break;
                     }
@@ -809,7 +868,7 @@ impl FolderSync {
                         }
                     }
                     MessageType::Request => {
-                        if let Err(e) = self.serve_request(&frame.payload) {
+                        if let Err(e) = self.serve_request_mount(&frame.payload, host) {
                             abort_fetch!("取块失败 {e}");
                         }
                     }
@@ -906,6 +965,218 @@ impl FolderSync {
                     println!("[水合] {}：已固定（始终保留），主动拉内容", file.name);
                 }
                 Err(e) => println!("[水合] {}：已固定但主动水合失败：{e}", file.name),
+            }
+        }
+        Ok(())
+    }
+
+    /// 本地占位符改名/移动对账。
+    ///
+    /// Windows 在占位符改名后不会自动改 FileIdentity 里存的旧相对路径；扫描如果把新名字
+    /// 当成新文件去读内容，未完整水合的占位符会触发 `FETCH_DATA`，而引擎线程正卡在扫描里，
+    /// 形成自锁。这里先用 FileIdentity 找到旧名字，把本地索引、水合账本和辅助状态迁到新名字，
+    /// 再生成「旧名删除 + 新名新增」两条本地变更交给同步；整个过程不读取占位符内容。
+    fn reconcile_placeholder_renames(
+        &mut self,
+        host: &dyn PlaceholderHost,
+    ) -> Result<Vec<FileInfo>, FolderError> {
+        let mut changes = Vec::new();
+        for name in scan::list_file_names(&self.root)? {
+            if self.store.local(&name)?.is_some_and(|entry| !entry.deleted) {
+                continue;
+            }
+            let Some((identity, _hydrated)) = host.placeholder_info(&name) else {
+                continue;
+            };
+            if identity.is_empty() || identity == name {
+                continue;
+            }
+            let Some(old) = self.store.local(&identity)? else {
+                continue;
+            };
+            if old.deleted || old.r#type == FileInfoType::Directory as i32 {
+                continue;
+            }
+            // 旧路径还在：更像是复制了一份占位符，不是改名。
+            if self.local_path(&identity)?.exists() {
+                continue;
+            }
+
+            let path = self.local_path(&name)?;
+            if let Err(e) = host.update_placeholder_identity(&name) {
+                println!("[改名] {identity} → {name}：更新 FileIdentity 失败（继续）：{e}");
+            }
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let (modified_s, modified_ns) =
+                scan::split_time(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+            let mut version = old
+                .version
+                .as_ref()
+                .map(VersionVector::from_proto)
+                .unwrap_or_default();
+            version.bump(self.own.short_id());
+            let version = version.to_proto();
+
+            // 新名字：复用旧条目的块列表，不读占位符内容；版本推进一次。
+            let mut new_file = old.clone();
+            new_file.name = name.clone();
+            new_file.modified_s = modified_s;
+            new_file.modified_ns = modified_ns;
+            new_file.modified_by = self.own.short_id();
+            new_file.sequence = self.store.next_sequence()?;
+            new_file.version = Some(version.clone());
+            new_file.deleted = false;
+            new_file.previous_blocks_hash = Vec::new();
+            self.store.put_local(&new_file)?;
+
+            // 旧名字：发一条删除。
+            let deleted = FileInfo {
+                name: identity.clone(),
+                r#type: old.r#type,
+                deleted: true,
+                modified_s,
+                modified_by: self.own.short_id(),
+                version: Some(version),
+                sequence: self.store.next_sequence()?,
+                no_permissions: true,
+                permissions: 0,
+                ..Default::default()
+            };
+            self.store.put_local(&deleted)?;
+
+            // 账本和辅助状态跟着文件改名。
+            if let Some(entry) = self.hydrated.remove(&identity) {
+                self.hydrated.insert(name.clone(), entry);
+            }
+            self.rename_aux_state(&identity, &name);
+
+            // 对端索引还没确认改名之前，先给新名字一个 peer 别名，
+            // 这样改名后立刻读取缺失区间也能按旧块列表取数。
+            if self.store.peer(&name)?.is_none() {
+                if let Some(mut peer_old) = self.store.peer(&identity)? {
+                    peer_old.name = name.clone();
+                    self.store.put_peer(&peer_old)?;
+                }
+            }
+
+            println!("[改名] {identity} → {name}");
+            changes.push(new_file);
+            changes.push(deleted);
+        }
+        changes.sort_by_key(|f| f.sequence);
+        Ok(changes)
+    }
+
+    /// 改名/移动后把按名字记的辅助状态一起迁过去。
+    fn rename_aux_state(&mut self, from: &str, to: &str) {
+        if let Some(v) = self.evict_retry.remove(from) {
+            self.evict_retry.insert(to.to_owned(), v);
+        }
+        if self.pin_hydrate_requested.remove(from) {
+            self.pin_hydrate_requested.insert(to.to_owned());
+        }
+        if self.user_release_pending.remove(from) {
+            self.user_release_pending.insert(to.to_owned());
+        }
+        if self.replace_restore_pin.remove(from) {
+            self.replace_restore_pin.insert(to.to_owned());
+        }
+        if self.replace_in_flight.remove(from) {
+            self.replace_in_flight.insert(to.to_owned());
+        }
+    }
+
+    /// 启动时把「本地产生、还没纳管」的文件列入待纳管；等对端确认版本后再处理。
+    fn seed_manage_pending(&mut self, host: &dyn PlaceholderHost) -> Result<(), FolderError> {
+        if !self.placeholder {
+            return Ok(());
+        }
+        for file in self.store.all_local()? {
+            if file.deleted
+                || file.r#type == FileInfoType::Directory as i32
+                || file.sequence <= 0
+            {
+                continue;
+            }
+            // 已经是占位符且对端版本一致：已经纳管并且 in-sync，不用再动。
+            let already_managed =
+                host.placeholder_info(&file.name).is_some() && self.eviction_proof(&file.name)?;
+            if !already_managed {
+                self.manage_pending.insert(file.name);
+            }
+        }
+        if !self.manage_pending.is_empty() {
+            self.manage_check = true;
+        }
+        Ok(())
+    }
+
+    /// 处理待纳管文件：只有对端确认了本地版本（`eviction_proof` 同时核对块哈希和磁盘 mtime）
+    /// 之后，才把本地新文件转成已水合占位符、或把本地修改过的占位符标回 in-sync。
+    ///
+    /// 这里**只转占位符，不脱水**：内容仍在本地；之后由用户「释放空间」或显式缓存上限决定释放。
+    fn process_manage_pending(&mut self, host: &dyn PlaceholderHost) -> Result<(), FolderError> {
+        if !self.placeholder || self.manage_pending.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let names: Vec<String> = self.manage_pending.iter().cloned().collect();
+        for name in names {
+            if self.manage_retry.get(&name).is_some_and(|until| *until > now) {
+                continue;
+            }
+            let Some(local) = self.store.local(&name)? else {
+                self.manage_pending.remove(&name);
+                self.manage_retry.remove(&name);
+                continue;
+            };
+            if local.deleted
+                || local.r#type == FileInfoType::Directory as i32
+                || local.sequence <= 0
+            {
+                self.manage_pending.remove(&name);
+                self.manage_retry.remove(&name);
+                continue;
+            }
+            // 对端还没确认这个版本，或者磁盘上的内容又变了：等下一轮。
+            if !self.eviction_proof(&name)? {
+                continue;
+            }
+            let is_placeholder = host.placeholder_info(&name).is_some();
+            match host.adopt_after_upload(&name) {
+                Ok(false) => {
+                    self.manage_pending.remove(&name);
+                    self.manage_retry.remove(&name);
+                }
+                Ok(true) => {
+                    if is_placeholder {
+                        // 本地修改过的占位符：标回 in-sync；部分水合账本保持不动。
+                        if host.is_hydrated(&name) && !self.hydrated.contains_key(&name) {
+                            self.hydrated.insert(
+                                name.clone(),
+                                HydratedFile::full(local.size.max(0), now_millis()),
+                            );
+                        }
+                        println!("[纳管] {name}：上传完成，占位符已标回 in-sync");
+                    } else {
+                        self.hydrated.insert(
+                            name.clone(),
+                            HydratedFile::full(local.size.max(0), now_millis()),
+                        );
+                        println!(
+                            "[纳管] {name}：上传完成，转为已水合占位符（内容保留，可选择性释放）"
+                        );
+                    }
+                    self.manage_pending.remove(&name);
+                    self.manage_retry.remove(&name);
+                }
+                Err(e) => {
+                    self.manage_retry
+                        .insert(name.clone(), now + Duration::from_secs(2));
+                    println!("[纳管] {name} 失败（2 秒后重试）：{e}");
+                }
             }
         }
         Ok(())
@@ -1112,6 +1383,7 @@ impl FolderSync {
                     self.store.put_peer(file)?;
                 }
                 self.consider(&index.files)?;
+                self.manage_check = true;
             }
             MessageType::IndexUpdate => {
                 let update = IndexUpdate::decode(frame.payload.as_slice())?;
@@ -1128,6 +1400,7 @@ impl FolderSync {
                     self.store.put_peer(file)?;
                 }
                 self.consider(&update.files)?;
+                self.manage_check = true;
             }
             MessageType::Request => self.serve_request(&frame.payload)?,
             MessageType::Ping => self.conn.write_frame(MessageType::Ping, &Ping {}.encode_to_vec())?,
@@ -1584,6 +1857,40 @@ impl FolderSync {
 
     fn serve_request(&mut self, payload: &[u8]) -> Result<(), FolderError> {
         let request = Request::decode(payload)?;
+        self.serve_decoded_request(request)
+    }
+
+    /// 占位符模式下对端来要块：本地还没完整水合时绝不能读（读了会触发 `FETCH_DATA`，
+    /// 引擎线程正卡在这里，会自锁）。回 NoSuchFile 让对端重试或走改名检测。
+    fn serve_request_mount(
+        &mut self,
+        payload: &[u8],
+        host: &dyn PlaceholderHost,
+    ) -> Result<(), FolderError> {
+        let request = Request::decode(payload)?;
+        let unhydrated_placeholder = self.placeholder
+            && !host.is_hydrated(&request.name)
+            && host
+                .placeholder_info(&request.name)
+                .is_some_and(|(_, hydrated)| !hydrated);
+        if unhydrated_placeholder {
+            println!(
+                "[服务] {}：本地还没有完整内容，暂不按块提供",
+                request.name
+            );
+            let response = Response {
+                id: request.id,
+                data: Vec::new(),
+                code: ErrorCode::NoSuchFile as i32,
+            };
+            self.conn
+                .write_frame(MessageType::Response, &response.encode_to_vec())?;
+            return Ok(());
+        }
+        self.serve_decoded_request(request)
+    }
+
+    fn serve_decoded_request(&mut self, request: Request) -> Result<(), FolderError> {
         let (data, code) = match self.read_block(&request) {
             Ok(bytes) => (bytes, ErrorCode::NoError),
             Err(_) => (Vec::new(), ErrorCode::NoSuchFile),
@@ -1619,20 +1926,43 @@ impl FolderSync {
     }
 
     /// 读超时的时候看一眼本地有没有新变化，有就发 IndexUpdate。
-    fn tick(&mut self) -> Result<(), FolderError> {
-        let changed = scan::scan_with_skip(
-            &self.root,
-            &self.store,
-            self.own,
-            &self.replace_in_flight,
-        )?;
-        if changed.is_empty() {
-            return Ok(());
-        }
+    fn tick(&mut self, host: Option<&dyn PlaceholderHost>) -> Result<(), FolderError> {
+        let mut changed = match host {
+            Some(host) => self.reconcile_placeholder_renames(host)?,
+            None => Vec::new(),
+        };
+        let scanned = match host {
+            Some(host) => scan::scan_with_skip_and_probe(
+                &self.root,
+                &self.store,
+                self.own,
+                &self.replace_in_flight,
+                &|name| host.placeholder_info(name).map(|(_, hydrated)| hydrated),
+            )?,
+            None => scan::scan_with_skip(
+                &self.root,
+                &self.store,
+                self.own,
+                &self.replace_in_flight,
+            )?,
+        };
+        changed.extend(scanned);
+        changed.sort_by_key(|f| f.sequence);
         for file in &changed {
             if file.deleted {
                 self.forget_hydration(&file.name);
+                self.manage_pending.remove(&file.name);
+                self.manage_retry.remove(&file.name);
+            } else if self.placeholder && file.r#type != FileInfoType::Directory as i32 {
+                // 本地新建/修改：等对端确认版本后纳管为已水合占位符（不自动释放）。
+                self.manage_pending.insert(file.name.clone());
             }
+        }
+        if self.placeholder && !self.manage_pending.is_empty() {
+            self.manage_check = true;
+        }
+        if changed.is_empty() {
+            return Ok(());
         }
         let last = changed.last().map_or(self.last_sent, |f| f.sequence);
         let update = IndexUpdate {
