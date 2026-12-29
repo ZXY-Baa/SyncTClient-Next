@@ -3,9 +3,10 @@
 //!
 //! 用法：
 //!   stc-mount --addr <地址> --dir <身份/状态目录> --folder <文件夹ID> --path <本地目录>
-//!            [--label <标签>] [--expect <DeviceId>] [--seconds <N>]
+//!            [--label <标签>] [--expect <DeviceId>] [--seconds <N>] [--cache-mb <N>] [--tray]
 //!
 //! `--seconds` 不给或给 0 就一直跑（Ctrl+C 结束）。
+//! `--tray` 加系统托盘图标：右键可暂停/恢复同步、打开同步文件夹、退出；tooltip 显示水合进度。
 
 use std::process::ExitCode;
 
@@ -42,12 +43,17 @@ fn windows_main() -> ExitCode {
     let mut expected: Option<DeviceId> = None;
     let mut seconds: u64 = 0;
     let mut cache_mb: f64 = 0.0;
+    let mut tray_enabled = false;
 
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
         let value = args.get(i + 1).cloned();
         match (key, value) {
+            ("--tray", _) => {
+                tray_enabled = true;
+                i += 1;
+            }
             ("--addr", Some(v)) => {
                 addr = Some(v);
                 i += 2;
@@ -107,7 +113,7 @@ fn windows_main() -> ExitCode {
 
     let (Some(addr), Some(dir), Some(folder), Some(path)) = (addr, dir, folder, path) else {
         eprintln!(
-            "用法：stc-mount --addr <地址> --dir <身份/状态目录> --folder <文件夹ID> --path <本地目录> [--label <标签>] [--expect <DeviceId>] [--seconds <N>] [--cache-mb <N>]"
+            "用法：stc-mount --addr <地址> --dir <身份/状态目录> --folder <文件夹ID> --path <本地目录> [--label <标签>] [--expect <DeviceId>] [--seconds <N>] [--cache-mb <N>] [--tray]"
         );
         return ExitCode::from(2);
     };
@@ -196,6 +202,23 @@ fn windows_main() -> ExitCode {
         println!("缓存上限：{cache_mb} MB");
     }
 
+    let tray = if tray_enabled {
+        match stc_winfs::tray::start(&root, &label) {
+            Ok(tray) => {
+                sync.set_control_flags(tray.pause_flag(), tray.quit_flag());
+                sync.set_progress_slot(tray.progress_slot());
+                Some(tray)
+            }
+            Err(e) => {
+                eprintln!("托盘启动失败：{e}");
+                cfapi::disconnect_sync_root(mount.key);
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
     let duration = if seconds == 0 {
         None
     } else {
@@ -203,6 +226,10 @@ fn windows_main() -> ExitCode {
     };
 
     let result = sync.run_mount(&mut host, Duration::from_millis(200), duration);
+
+    if let Some(tray) = tray {
+        tray.close();
+    }
 
     // 收尾：只断开连接，**不撤销注册**——
     // CfUnregisterSyncRoot 会把根里的占位符文件一起删掉（实测）。同步根跟

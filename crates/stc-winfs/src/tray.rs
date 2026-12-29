@@ -1,0 +1,597 @@
+//! 系统托盘图标：暂停/恢复同步、显示当前水合进度、打开同步文件夹、退出。
+//!
+//! 只依赖 Win32 的用户态 API（不引额外 crate）。托盘线程跑一个隐藏窗口的消息循环，
+//! 通过共享的原子标志/进度槽和引擎通信：
+//!
+//! - 暂停：引擎停止后台同步（扫描、占位符、纳管、固定水合、驱逐、对端索引处理），
+//!   但**用户读占位符触发的按需水合仍会继续**；
+//! - 进度：引擎在每次 `FETCH_DATA` 期间把 `HydrationProgress` 写进共享槽，
+//!   托盘定时读出来刷新 tooltip（暂停时显示「已暂停同步」）；
+//! - 退出：设置退出标志并移除图标，`stc-mount` 的主循环随后收尾断开。
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use stc_folder::engine::HydrationProgress;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, HMENU, IDI_APPLICATION, LoadIconW,
+    MENU_ITEM_FLAGS, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowTextW, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
+};
+use windows::core::PCWSTR;
+
+/// 隐藏窗口的类名（也方便真机测试用 `FindWindowW` 找到托盘窗口）。
+const TRAY_WINDOW_CLASS: &str = "SyncTClientNextTray";
+const TRAY_ICON_ID: u32 = 1;
+const TRAY_TIMER_ID: usize = 1;
+const TRAY_TIMER_MS: u32 = 500;
+/// 托盘回调消息：`WM_APP + 1` 是自定义消息的安全起点。
+const WM_TRAY_ICON: u32 = WM_APP + 1;
+
+const CMD_OPEN_FOLDER: usize = 1001;
+const CMD_TOGGLE_PAUSE: usize = 1002;
+const CMD_QUIT: usize = 1003;
+
+/// 当前唯一托盘共享状态。WndProc 只能拿到 HWND，通过这个全局表找到状态。
+///
+/// 同一进程只支持一个托盘（`start` 会拒绝重复启动）。
+static ACTIVE: Mutex<Option<Arc<TrayShared>>> = Mutex::new(None);
+
+struct TrayShared {
+    pause: Arc<AtomicBool>,
+    quit: Arc<AtomicBool>,
+    progress: Arc<Mutex<Option<HydrationProgress>>>,
+    root: PathBuf,
+    label: String,
+    /// 上一次写进 tooltip 的文字；没变化就不重复调 Shell_NotifyIconW。
+    last_status: Mutex<String>,
+}
+
+/// 托盘句柄：把控制标志和进度槽交给引擎，退出时停掉托盘线程。
+pub struct TrayHandle {
+    pause: Arc<AtomicBool>,
+    quit: Arc<AtomicBool>,
+    progress: Arc<Mutex<Option<HydrationProgress>>>,
+    /// HWND 是窗口线程的指针；转成 isize 存在这里，避免给 TrayHandle 加平台约束。
+    hwnd: isize,
+    join: Option<JoinHandle<()>>,
+}
+
+impl TrayHandle {
+    /// 引擎用的暂停标志（true = 已暂停后台同步）。
+    #[must_use]
+    pub fn pause_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.pause)
+    }
+
+    /// 引擎用的退出标志（true = 尽快退出）。
+    #[must_use]
+    pub fn quit_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.quit)
+    }
+
+    /// 引擎写入当前水合进度的共享槽。
+    #[must_use]
+    pub fn progress_slot(&self) -> Arc<Mutex<Option<HydrationProgress>>> {
+        Arc::clone(&self.progress)
+    }
+
+    /// 移除托盘图标并等待托盘线程结束。可以重复调用（`Drop` 也会兜底）。
+    pub fn close(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(join) = self.join.take() {
+            if !join.is_finished() {
+                // 窗口已经销毁时 PostMessageW 会失败，忽略即可；下面 join 依然会返回。
+                let hwnd = HWND(self.hwnd as *mut c_void);
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+            let _ = join.join();
+        }
+        clear_active();
+    }
+}
+
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// 启动托盘。`root` 是「打开同步文件夹」要打开的本机目录，`label` 用于提示文字。
+///
+/// 返回前已经创建好图标并进入消息循环；失败时不会留下半成品图标。
+pub fn start(root: &Path, label: &str) -> Result<TrayHandle, String> {
+    let pause = Arc::new(AtomicBool::new(false));
+    let quit = Arc::new(AtomicBool::new(false));
+    let progress: Arc<Mutex<Option<HydrationProgress>>> = Arc::new(Mutex::new(None));
+    let shared = Arc::new(TrayShared {
+        pause: Arc::clone(&pause),
+        quit: Arc::clone(&quit),
+        progress: Arc::clone(&progress),
+        root: root.to_path_buf(),
+        label: label.to_owned(),
+        last_status: Mutex::new(String::new()),
+    });
+
+    {
+        let mut active = ACTIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active.is_some() {
+            return Err("托盘已经在运行".to_owned());
+        }
+        *active = Some(Arc::clone(&shared));
+    }
+
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
+    let thread_shared = Arc::clone(&shared);
+    let join = match thread::Builder::new()
+        .name("stc-tray".to_owned())
+        .spawn(move || tray_thread(thread_shared, ready_tx))
+    {
+        Ok(join) => join,
+        Err(e) => {
+            clear_active();
+            return Err(format!("启动托盘线程失败：{e}"));
+        }
+    };
+
+    match ready_rx.recv() {
+        Ok(Ok(hwnd)) => {
+            println!("[托盘] 图标已创建（双击打开同步文件夹，右键可暂停/恢复/退出）");
+            Ok(TrayHandle {
+                pause,
+                quit,
+                progress,
+                hwnd,
+                join: Some(join),
+            })
+        }
+        Ok(Err(e)) => {
+            let _ = join.join();
+            clear_active();
+            Err(e)
+        }
+        Err(_) => {
+            // 线程没发结果就退出了（例如在创建窗口前 panic）。
+            let _ = join.join();
+            clear_active();
+            Err("托盘线程启动时退出".to_owned())
+        }
+    }
+}
+
+fn tray_thread(shared: Arc<TrayShared>, ready: Sender<Result<isize, String>>) {
+    match create_tray(&shared) {
+        Ok(hwnd) => {
+            let _ = ready.send(Ok(hwnd.0 as isize));
+            run_message_loop();
+            // 正常关窗时 WM_CLOSE 已经删过图标；这里再删一次无害，也覆盖异常退出路径。
+            remove_tray_icon(hwnd);
+        }
+        Err(e) => {
+            let _ = ready.send(Err(e));
+        }
+    }
+    clear_active();
+}
+
+fn create_tray(shared: &TrayShared) -> Result<HWND, String> {
+    let module = unsafe { GetModuleHandleW(None) }.map_err(|e| format!("取模块句柄失败：{e}"))?;
+    let hinstance = HINSTANCE(module.0);
+    let class_name = wide_nul(TRAY_WINDOW_CLASS);
+    let window_title = wide_nul("SyncTClient Next");
+
+    let wc = WNDCLASSEXW {
+        cbSize: u32::try_from(size_of::<WNDCLASSEXW>()).unwrap_or(0),
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinstance,
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    // 重复启动（同一进程）时类已存在，忽略失败，让 CreateWindowExW 给出真实错误。
+    let _ = unsafe { RegisterClassExW(&wc) };
+
+    let hwnd = match unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(window_title.as_ptr()),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+    } {
+        Ok(hwnd) => hwnd,
+        Err(e) => return Err(format!("创建托盘窗口失败：{e}")),
+    };
+
+    let icon = match unsafe { LoadIconW(None, IDI_APPLICATION) } {
+        Ok(icon) => icon,
+        Err(e) => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(format!("加载托盘图标失败：{e}"));
+        }
+    };
+
+    let initial = status_text(&shared.label, shared.pause.load(Ordering::Relaxed), None);
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY_ICON,
+        hIcon: icon,
+        ..Default::default()
+    };
+    copy_wide(&mut nid.szTip, &initial);
+
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
+    if !added {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return Err("添加托盘图标失败（Shell_NotifyIconW）".to_owned());
+    }
+
+    *shared
+        .last_status
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = initial.clone();
+    set_window_title(hwnd, &initial);
+
+    let timer = unsafe { SetTimer(Some(hwnd), TRAY_TIMER_ID, TRAY_TIMER_MS, None) };
+    if timer == 0 {
+        // 定时器只影响 tooltip 刷新；失败时图标和菜单仍可用，但进度不会自动更新。
+        eprintln!("[托盘] 警告：SetTimer 失败，进度不会自动刷新");
+    }
+
+    Ok(hwnd)
+}
+
+fn run_message_loop() {
+    let mut msg = MSG::default();
+    loop {
+        let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if !result.as_bool() {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn clear_active() {
+    let mut active = ACTIVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *active = None;
+}
+
+fn active_shared() -> Option<Arc<TrayShared>> {
+    ACTIVE
+        .lock()
+        .ok()
+        .and_then(|active| active.as_ref().map(Arc::clone))
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_TRAY_ICON => {
+                // Shell 通知图标回调的 lParam 是鼠标消息（v0 风格）。
+                let event = (lparam.0 as u32) & 0xFFFF;
+                match event {
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        if let Some(shared) = active_shared() {
+                            show_menu(hwnd, &shared);
+                        }
+                    }
+                    WM_LBUTTONDBLCLK => {
+                        if let Some(shared) = active_shared() {
+                            open_folder(&shared);
+                        }
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                // 菜单项的 ID 在 wParam 的低 16 位。
+                let command = wparam.0 & 0xFFFF;
+                if let Some(shared) = active_shared() {
+                    handle_command(hwnd, command, &shared);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if wparam.0 == TRAY_TIMER_ID {
+                    if let Some(shared) = active_shared() {
+                        refresh_tooltip(hwnd, &shared);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                remove_tray_icon(hwnd);
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+}
+
+/// 读引擎写入的进度并刷新 tooltip / 隐藏窗口标题。
+///
+/// 隐藏窗口标题与 tooltip 保持同一段文字，既是诊断信息，也让自动化测试能用
+/// `GetWindowTextW` 读到当前状态（真正给用户看的是 tooltip）。
+fn refresh_tooltip(hwnd: HWND, shared: &TrayShared) {
+    let progress = shared
+        .progress
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let status = status_text(
+        &shared.label,
+        shared.pause.load(Ordering::Relaxed),
+        progress.as_ref(),
+    );
+    {
+        let mut last = shared
+            .last_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *last == status {
+            return;
+        }
+        *last = status.clone();
+    }
+
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_TIP,
+        ..Default::default()
+    };
+    copy_wide(&mut nid.szTip, &status);
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+    set_window_title(hwnd, &status);
+}
+
+fn set_window_title(hwnd: HWND, text: &str) {
+    let wide = wide_nul(text);
+    let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(wide.as_ptr())) };
+}
+
+fn show_menu(hwnd: HWND, shared: &TrayShared) {
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+    let paused = shared.pause.load(Ordering::Relaxed);
+    let progress = shared
+        .progress
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let status = status_text(&shared.label, paused, progress.as_ref());
+
+    append_menu_item(menu, MF_STRING | MF_GRAYED, 0, &status);
+    append_menu_item(
+        menu,
+        MF_STRING,
+        CMD_TOGGLE_PAUSE,
+        if paused {
+            "恢复同步"
+        } else {
+            "暂停同步"
+        },
+    );
+    append_menu_item(menu, MF_STRING, CMD_OPEN_FOLDER, "打开同步文件夹");
+    append_menu_item(menu, MF_SEPARATOR, 0, "");
+    append_menu_item(menu, MF_STRING, CMD_QUIT, "退出");
+
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, cursor.x, cursor.y, None, hwnd, None);
+        let _ = DestroyMenu(menu);
+        // 让菜单在点击别处时能正常消失（TrackPopupMenu 的常规搭配）。
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn append_menu_item(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
+    let wide = wide_nul(text);
+    let _ = unsafe { AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr())) };
+}
+
+fn handle_command(hwnd: HWND, command: usize, shared: &TrayShared) {
+    match command {
+        CMD_OPEN_FOLDER => open_folder(shared),
+        CMD_TOGGLE_PAUSE => {
+            let paused = !shared.pause.load(Ordering::Relaxed);
+            shared.pause.store(paused, Ordering::Relaxed);
+            if paused {
+                println!("[托盘] 已暂停同步（后台同步/上传暂停；读取占位符仍按需水合）");
+            } else {
+                println!("[托盘] 已恢复同步");
+            }
+            refresh_tooltip(hwnd, shared);
+        }
+        CMD_QUIT => {
+            println!("[托盘] 退出同步");
+            shared.quit.store(true, Ordering::Relaxed);
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        _ => {}
+    }
+}
+
+fn open_folder(shared: &TrayShared) {
+    match Command::new("explorer.exe").arg(&shared.root).spawn() {
+        Ok(_) => println!("[托盘] 打开同步文件夹：{}", shared.root.display()),
+        Err(e) => eprintln!("[托盘] 打开同步文件夹失败：{e}"),
+    }
+}
+
+/// tooltip / 菜单 / 窗口标题共用的状态文字。
+///
+/// 暂停优先显示「已暂停同步」；否则有进度显示「水合 <文件名> <百分比>」，没有就显示空闲。
+fn status_text(label: &str, paused: bool, progress: Option<&HydrationProgress>) -> String {
+    let label = clip(label, 24);
+    if paused {
+        return format!("SyncTClient Next [{label}] - 已暂停同步");
+    }
+    if let Some(progress) = progress {
+        let total = progress.total.max(0);
+        let done = progress.done.clamp(0, total);
+        let percent = if total > 0 {
+            done.saturating_mul(100) / total
+        } else {
+            0
+        };
+        let base = progress.name.rsplit('/').next().unwrap_or(&progress.name);
+        let name = clip(base, 40);
+        return format!("SyncTClient Next [{label}] - 水合 {name} {percent}%");
+    }
+    format!("SyncTClient Next [{label}] - 空闲")
+}
+
+fn clip(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut clipped: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+fn wide_nul(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 把字符串写进定长 UTF-16 缓冲区，保证以 NUL 结尾；放不下时按 UTF-16 码元截断，
+/// 不会把一个代理对从中间切开。`szTip` 有 128 个码元。
+fn copy_wide(buffer: &mut [u16], text: &str) {
+    buffer.fill(0);
+    if buffer.is_empty() {
+        return;
+    }
+    let limit = buffer.len() - 1;
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut count = units.len().min(limit);
+    if count < units.len() && count > 0 && (0xD800..=0xDBFF).contains(&units[count - 1]) {
+        count -= 1;
+    }
+    buffer[..count].copy_from_slice(&units[..count]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_text_shows_idle_pause_and_progress() {
+        let idle = status_text("文档", false, None);
+        assert!(idle.contains("文档") && idle.contains("空闲"), "{idle}");
+
+        let progress = HydrationProgress {
+            name: "dir/big.bin".to_owned(),
+            done: 1_048_576,
+            total: 4_194_304,
+        };
+        let hydrating = status_text("文档", false, Some(&progress));
+        assert!(
+            hydrating.contains("big.bin") && hydrating.contains("25%"),
+            "{hydrating}"
+        );
+        // 暂停文案优先于进度（暂停只停后台同步，读占位符仍可水合，但状态先告诉用户已暂停）。
+        let paused = status_text("文档", true, Some(&progress));
+        assert!(paused.contains("已暂停同步"), "{paused}");
+    }
+
+    #[test]
+    fn status_text_clamps_progress_and_clips_long_names() {
+        let over = HydrationProgress {
+            name: "x".repeat(100),
+            done: 900,
+            total: 100,
+        };
+        let text = status_text(&"l".repeat(100), false, Some(&over));
+        assert!(text.contains("100%"), "{text}");
+        assert!(text.contains('…'), "过长的名字应该被截断：{text}");
+
+        let empty = HydrationProgress {
+            name: "zero.bin".to_owned(),
+            done: 0,
+            total: 0,
+        };
+        assert!(status_text("p", false, Some(&empty)).contains("0%"));
+    }
+
+    #[test]
+    fn copy_wide_always_nul_terminates_and_keeps_surrogate_pairs() {
+        let mut buffer = [0xFFFFu16; 6];
+        // 5 个 emoji = 10 个 UTF-16 码元，放不进 5 个码元 + NUL；不能切在代理对中间。
+        copy_wide(&mut buffer, "😀😀😀😀😀");
+        assert_eq!(buffer[5], 0);
+        let used = buffer.iter().position(|&u| u == 0).unwrap();
+        assert!(used <= 4, "最少要给 NUL 留 1 个码元：{buffer:?}");
+        assert_eq!(used % 2, 0, "截断后不能留下半个代理对：{buffer:?}");
+        assert!(
+            (0xDC00..=0xDFFF).contains(&buffer[used - 1]),
+            "截断后最后一个码元必须是低代理：{buffer:?}"
+        );
+    }
+}

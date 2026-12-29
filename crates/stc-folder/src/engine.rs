@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use prost::Message;
@@ -38,6 +40,21 @@ pub struct FetchJob {
     /// CFAPI 的 TransferKey / ConnectionKey，原样交回去
     pub transfer_key: i64,
     pub connection_key: i64,
+}
+
+/// 当前正在进行的按需水合进度（托盘等 UI 读取）。
+///
+/// `done` / `total` 是**整个文件**的进度：`total` 是文件大小，`done` 是水合账本里
+/// 已有的字节加上本次已交付的字节（近似值，结束时由 ON_DISK 校准）。用文件级进度
+/// 是因为 Progressive 后台预取每次只请求 4 KiB，按单次请求算百分比会一直是 0%。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HydrationProgress {
+    /// 相对路径（与索引、占位符 FileIdentity 一致）。
+    pub name: String,
+    /// 当前文件已水合的字节数（账本 + 本次已交付）。
+    pub done: i64,
+    /// 文件总大小。
+    pub total: i64,
 }
 
 /// 把一条 `FETCH_DATA` 请求对齐到 4 KiB 扇区，得到实际要覆盖的 `[start, end)`。
@@ -272,6 +289,14 @@ pub struct FolderSync {
     manage_retry: HashMap<String, Instant>,
     /// 下一次循环是否检查待纳管队列（由扫描变化或对端索引更新触发，避免每轮全量重查）。
     manage_check: bool,
+    /// 托盘「暂停同步」：暂停后台同步、扫描、纳管与驱逐；用户读取触发的按需水合照常服务。
+    pause_flag: Option<Arc<AtomicBool>>,
+    /// 托盘「退出」：让主循环和进行中的水合尽快结束。
+    quit_flag: Option<Arc<AtomicBool>>,
+    /// 当前正在进行的按需水合进度槽；None 表示空闲（或没接 UI）。
+    progress_slot: Option<Arc<Mutex<Option<HydrationProgress>>>>,
+    /// 暂停期间收到的对端帧（Request / Index / IndexUpdate），恢复后按顺序处理。
+    paused_frames: VecDeque<Frame>,
 }
 
 impl FolderSync {
@@ -313,6 +338,10 @@ impl FolderSync {
             manage_pending: HashSet::new(),
             manage_retry: HashMap::new(),
             manage_check: false,
+            pause_flag: None,
+            quit_flag: None,
+            progress_slot: None,
+            paused_frames: VecDeque::new(),
         }
     }
 
@@ -325,6 +354,36 @@ impl FolderSync {
     /// 回调 60 秒没收到进度就超时）。主要给测试调短用。
     pub fn set_fetch_heartbeat_interval(&mut self, interval: Duration) {
         self.fetch_heartbeat = interval;
+    }
+
+    /// 接上托盘等外部控制标志（暂停 / 退出）。在 `run_mount` 前调用。
+    pub fn set_control_flags(&mut self, pause: Arc<AtomicBool>, quit: Arc<AtomicBool>) {
+        self.pause_flag = Some(pause);
+        self.quit_flag = Some(quit);
+    }
+
+    /// 接上当前水合进度槽（托盘 tooltip 用）。水合开始、交付和结束时更新。
+    pub fn set_progress_slot(&mut self, slot: Arc<Mutex<Option<HydrationProgress>>>) {
+        self.progress_slot = Some(slot);
+    }
+
+    fn pause_requested(&self) -> bool {
+        self.pause_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    fn quit_requested(&self) -> bool {
+        self.quit_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    fn set_progress(&self, progress: Option<HydrationProgress>) {
+        if let Some(slot) = &self.progress_slot {
+            let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = progress;
+        }
     }
 
     /// 现在缓存里有多少已水合的字节（按实际区间算；部分水合只算拿到的那一段）。
@@ -510,33 +569,65 @@ impl FolderSync {
         let mut last_scan = Instant::now();
 
         loop {
+            if self.quit_requested() {
+                break;
+            }
+            if let Some(limit) = duration {
+                if started.elapsed() >= limit {
+                    break;
+                }
+            }
+
+            // 暂停也不阻断按需水合：用户读占位符时必须继续供块，否则资源管理器会挂住。
             while let Some(job) = host.next_fetch() {
+                if self.quit_requested() {
+                    break;
+                }
                 self.serve_fetch(&job, host)?;
             }
+            if self.quit_requested() {
+                break;
+            }
             self.apply_dehydrated(host)?;
-            self.drain_placeholders(host)?;
 
-            // 文件系统 watcher 攒到的变化（属性 / 名字 / 大小 / mtime）才扫盘；
-            // 每 5 秒兜底扫一次，防漏事件。
-            let dirty = host.take_fs_dirty();
-            if dirty || last_scan.elapsed() >= Duration::from_secs(5) {
-                self.tick(Some(host))?;
-                self.hydrate_pinned(host)?;
-                last_scan = Instant::now();
+            // 恢复后先把暂停期间攒下的对端帧按顺序处理掉。
+            while !self.pause_requested() && !self.quit_requested() {
+                let Some(frame) = self.paused_frames.pop_front() else {
+                    break;
+                };
+                self.handle_mount_frame(frame, host, false)?;
+                if self.closing {
+                    break;
+                }
             }
-            if self.manage_check {
-                self.manage_check = false;
-                self.process_manage_pending(host)?;
+            if self.closing || self.quit_requested() {
+                break;
             }
-            self.evict_if_needed(host, dirty)?;
+
+            // 暂停时后台维护全部停住：不建/更新占位符、不扫盘、不上传纳管、
+            // 不固定水合、不驱逐；dirty 标志和待处理帧留着恢复后再处理。
+            if !self.pause_requested() {
+                self.drain_placeholders(host)?;
+
+                // 文件系统 watcher 攒到的变化（属性 / 名字 / 大小 / mtime）才扫盘；
+                // 每 5 秒兜底扫一次，防漏事件。
+                let dirty = host.take_fs_dirty();
+                if dirty || last_scan.elapsed() >= Duration::from_secs(5) {
+                    self.tick(Some(host))?;
+                    self.hydrate_pinned(host)?;
+                    last_scan = Instant::now();
+                }
+                if self.manage_check {
+                    self.manage_check = false;
+                    self.process_manage_pending(host)?;
+                }
+                self.evict_if_needed(host, dirty)?;
+            }
 
             match self.conn.read_frame() {
                 Ok(frame) => {
-                    if frame.message_type == MessageType::Request {
-                        self.serve_request_mount(&frame.payload, host)?;
-                    } else {
-                        self.handle(&frame)?;
-                    }
+                    let paused = self.pause_requested();
+                    self.handle_mount_frame(frame, host, paused)?;
                     if self.closing {
                         break;
                     }
@@ -547,11 +638,7 @@ impl FolderSync {
                         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                     ) =>
                 {
-                    if let Some(limit) = duration {
-                        if started.elapsed() >= limit {
-                            break;
-                        }
-                    }
+                    // duration 在循环顶部统一检查（暂停期间对端持续来帧时也能按时退出）。
                 }
                 Err(TransportError::Io(e))
                     if matches!(
@@ -577,6 +664,34 @@ impl FolderSync {
             .encode_to_vec(),
         );
         Ok(self.report.clone())
+    }
+
+    /// 处理主循环读到的一条帧。
+    ///
+    /// 暂停时把对端发起的 `Request` / `Index` / `IndexUpdate` 先攒起来，恢复后按到达顺序
+    /// 处理；`Ping` / `Close` 等连接控制帧不受暂停影响，避免暂停期间连接掉线。
+    /// 正在进行的按需水合（`serve_fetch`）自己也会把这几类帧攒进同一个队列。
+    fn handle_mount_frame(
+        &mut self,
+        frame: Frame,
+        host: &mut dyn PlaceholderHost,
+        allow_stash: bool,
+    ) -> Result<(), FolderError> {
+        if allow_stash
+            && matches!(
+                frame.message_type,
+                MessageType::Request | MessageType::Index | MessageType::IndexUpdate
+            )
+        {
+            self.paused_frames.push_back(frame);
+            return Ok(());
+        }
+        if frame.message_type == MessageType::Request {
+            self.serve_request_mount(&frame.payload, host)?;
+        } else {
+            self.handle(&frame)?;
+        }
+        Ok(())
     }
 
     /// 把对端索引里「要但还没有」的条目交给 host 建占位符，建完记进本地索引
@@ -695,6 +810,16 @@ impl FolderSync {
         println!("[水合] {} [{start}..{end})", job.name);
         let total = end - start;
         let mut done: i64 = 0;
+        let baseline_hydrated = self
+            .hydrated
+            .get(&job.name)
+            .map_or(0, HydratedFile::bytes)
+            .min(file_size);
+        self.set_progress(Some(HydrationProgress {
+            name: job.name.clone(),
+            done: baseline_hydrated,
+            total: file_size,
+        }));
         // 本次实际交给 Windows 的字节区间（块合并后交付，可能比请求的区间大）。
         let mut delivered: Vec<(i64, i64)> = Vec::new();
         // Windows 的 FETCH_DATA 回调 60 秒收不到任何进度会失败。等慢块时读超时
@@ -706,6 +831,7 @@ impl FolderSync {
         macro_rules! abort_fetch {
             ($($arg:tt)*) => {{
                 println!("[水合] {}：{}", job.name, format_args!($($arg)*));
+                self.set_progress(None);
                 host.fail(job, start, total);
                 self.finish_hydration(host, &job.name, file_size, &delivered);
                 return Ok(());
@@ -742,13 +868,22 @@ impl FolderSync {
                         delivered.push((offset.max(0), (offset + len).min(file_size)));
                         done = (done + len).min(total);
                         host.progress(job, total, done);
+                        self.set_progress(Some(HydrationProgress {
+                            name: job.name.clone(),
+                            done: (baseline_hydrated + done).min(file_size),
+                            total: file_size,
+                        }));
                         ready_buf.clear();
                     }
                 }};
             }
 
             loop {
+                if self.quit_requested() {
+                    abort_fetch!("正在退出");
+                }
                 if host.is_cancelled(job) {
+                    self.set_progress(None);
                     self.finish_hydration(host, &job.name, file_size, &delivered);
                     println!("[水合] {}：取消了", job.name);
                     return Ok(());
@@ -778,8 +913,12 @@ impl FolderSync {
                         from_temporary: false,
                         block_no: i32::try_from(position).unwrap_or(0),
                     };
-                    self.conn
-                        .write_frame(MessageType::Request, &request.encode_to_vec())?;
+                    if let Err(e) = self
+                        .conn
+                        .write_frame(MessageType::Request, &request.encode_to_vec())
+                    {
+                        abort_fetch!("取块失败 {e}");
+                    }
                     outstanding.insert(id, position);
                     in_flight_bytes += block_bytes;
                     next_send += 1;
@@ -868,11 +1007,19 @@ impl FolderSync {
                         }
                     }
                     MessageType::Request => {
+                        if self.pause_requested() {
+                            self.paused_frames.push_back(frame);
+                            continue;
+                        }
                         if let Err(e) = self.serve_request_mount(&frame.payload, host) {
                             abort_fetch!("取块失败 {e}");
                         }
                     }
                     MessageType::Index | MessageType::IndexUpdate => {
+                        if self.pause_requested() {
+                            self.paused_frames.push_back(frame);
+                            continue;
+                        }
                         if let Err(e) = self.handle(&frame) {
                             abort_fetch!("取块失败 {e}");
                         }
@@ -893,6 +1040,7 @@ impl FolderSync {
             }
         }
 
+        self.set_progress(None);
         let complete = self.finish_hydration(host, &job.name, file_size, &delivered);
         let have = self.hydrated.get(&job.name).map_or(0, HydratedFile::bytes);
         if done >= total && complete {

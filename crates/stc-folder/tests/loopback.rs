@@ -758,6 +758,9 @@ fn loopback_placeholder_conflict_without_local_content_adopts_remote() {
 fn loopback_fetch_heartbeat_while_waiting_for_slow_block() {
     use prost::Message;
     use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use stc_folder::engine::HydrationProgress;
     use stc_protocol::messages::{
         BlockInfo, Close, ClusterConfig, ErrorCode, FileInfoType, Folder, FolderType, Index,
         MessageType, Request, Response,
@@ -843,11 +846,34 @@ fn loopback_fetch_heartbeat_while_waiting_for_slow_block() {
     let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &b.root, b.identity.device_id());
     sync.enable_placeholder_mode();
     sync.set_fetch_heartbeat_interval(Duration::from_millis(100));
+    let progress_slot: Arc<Mutex<Option<HydrationProgress>>> = Arc::new(Mutex::new(None));
+    sync.set_progress_slot(Arc::clone(&progress_slot));
     let mut host = make_cache_host(
         b.root.clone(),
         VecDeque::from([fetch_job("slow.txt", len)]),
         Vec::new(),
     );
+
+    // 托盘等 UI 从共享槽里读当前进度；在另一个线程轮询，模拟 tooltip 定时刷新。
+    let observed = Arc::clone(&progress_slot);
+    let monitoring = Arc::new(AtomicBool::new(true));
+    let stop_monitor = Arc::clone(&monitoring);
+    let monitor = thread::spawn(move || {
+        let mut snapshots = Vec::new();
+        while stop_monitor.load(Ordering::Relaxed) {
+            let current = observed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(progress) = current {
+                if snapshots.last() != Some(&progress) {
+                    snapshots.push(progress);
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        snapshots
+    });
 
     let report = sync
         .run_mount(
@@ -856,6 +882,8 @@ fn loopback_fetch_heartbeat_while_waiting_for_slow_block() {
             Some(Duration::from_secs(3)),
         )
         .unwrap();
+    monitoring.store(false, Ordering::Relaxed);
+    let snapshots = monitor.join().unwrap();
     slow.join().unwrap();
 
     assert_eq!(report.hydrations, 1);
@@ -876,6 +904,24 @@ fn loopback_fetch_heartbeat_while_waiting_for_slow_block() {
     );
     let last = host.progress.last().expect("水合完成要有一次最终进度");
     assert_eq!((last.1, last.2), (len, len));
+
+    assert!(
+        snapshots.iter().any(|progress| {
+            progress.name == "slow.txt" && progress.total == len && progress.done == 0
+        }),
+        "等慢块期间共享槽里应该能看到当前水合进度：{snapshots:?}"
+    );
+    assert!(
+        progress_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none(),
+        "水合结束（完成/取消/失败）后进度槽必须清空"
+    );
+    assert!(
+        snapshots.iter().all(|progress| progress.name == "slow.txt"),
+        "进度应指向当前水合的文件：{snapshots:?}"
+    );
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -1567,6 +1613,382 @@ fn loopback_hydration_ledger_prefers_on_disk_ranges() {
         "账本必须按 ON_DISK 区间刷新，不能按交付块累加成 300000"
     );
     assert!(!sync.is_fully_hydrated("big.bin"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------- 托盘暂停 / 恢复
+
+#[test]
+fn loopback_mount_pause_keeps_reads_but_defers_remote_index() {
+    use prost::Message;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use stc_protocol::messages::{
+        BlockInfo, ClusterConfig, ErrorCode, FileInfoType, Folder, FolderType, Index,
+        IndexUpdate, MessageType, Request, Response,
+    };
+
+    let base = temp_base("mount-pause");
+    let b = make_side(&base, "b");
+    let fake = DeviceIdentity::generate().unwrap();
+    let fake_id = fake.device_id();
+    let b_device = b.identity.device_id();
+
+    let first = b"read before pause".to_vec();
+    let second = b"read after pause".to_vec();
+    let arrived = b"index arrived while paused".to_vec();
+
+    let make_file = |name: &str, data: &[u8], sequence: i64| FileInfo {
+        name: name.to_owned(),
+        size: data.len() as i64,
+        modified_s: 1_700_000_000 + sequence,
+        modified_by: 1,
+        sequence,
+        blocks: vec![BlockInfo {
+            hash: Sha256::digest(data).to_vec(),
+            offset: 0,
+            size: i32::try_from(data.len()).unwrap(),
+        }],
+        r#type: FileInfoType::File as i32,
+        block_size: i32::try_from(data.len()).unwrap(),
+        no_permissions: true,
+        ..Default::default()
+    };
+
+    let index = Index {
+        folder: FOLDER.to_owned(),
+        files: vec![
+            make_file("first.txt", &first, 1),
+            make_file("second.txt", &second, 2),
+        ],
+        last_sequence: 2,
+    };
+    let update = IndexUpdate {
+        folder: FOLDER.to_owned(),
+        files: vec![make_file("new.txt", &arrived, 3)],
+        last_sequence: 3,
+        prev_sequence: 2,
+    };
+    let cluster = ClusterConfig {
+        folders: vec![Folder {
+            id: FOLDER.to_owned(),
+            label: "pause".to_owned(),
+            r#type: FolderType::SendReceive as i32,
+            ..Default::default()
+        }],
+        secondary: false,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let pause = Arc::new(AtomicBool::new(false));
+    let quit = Arc::new(AtomicBool::new(false));
+    let (request_tx, request_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (update_tx, update_rx) = mpsc::channel::<()>();
+
+    let b_pause = Arc::clone(&pause);
+    let b_quit = Arc::clone(&quit);
+    let b_identity = b.identity.clone();
+    let b_dir = b.dir.clone();
+    let b_root = b.root.clone();
+    let first_len = first.len() as i64;
+    let second_len = second.len() as i64;
+    let b_thread = thread::spawn(move || {
+        let conn = connect(&addr, &b_identity, Some(fake_id)).unwrap();
+        let store = IndexStore::open(&b_dir.join("index.db")).unwrap();
+        let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &b_root, b_identity.device_id());
+        sync.enable_placeholder_mode();
+        sync.set_control_flags(b_pause, b_quit);
+        let mut host = make_cache_host(
+            b_root.clone(),
+            VecDeque::from([
+                fetch_job("first.txt", first_len),
+                fetch_job("second.txt", second_len),
+            ]),
+            Vec::new(),
+        );
+        let report = sync
+            .run_mount(
+                &mut host,
+                Duration::from_millis(200),
+                Some(Duration::from_secs(SECONDS)),
+            )
+            .unwrap();
+        (host, report)
+    });
+
+    let first_peer = first.clone();
+    let second_peer = second.clone();
+    let peer = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut conn = accept(tcp, &fake, Some(b_device)).unwrap();
+        let _ = conn.read_cluster_config().unwrap();
+        conn.send_cluster_config(&cluster).unwrap();
+        conn.write_frame(MessageType::Index, &index.encode_to_vec())
+            .unwrap();
+
+        let read_request = |conn: &mut stc_transport::Connection| -> Option<Request> {
+            loop {
+                let frame = conn.read_frame().ok()?;
+                if frame.message_type == MessageType::Request {
+                    return Request::decode(frame.payload.as_slice()).ok();
+                }
+                if frame.message_type == MessageType::Close {
+                    return None;
+                }
+            }
+        };
+        let answer = |conn: &mut stc_transport::Connection, request: &Request, data: &[u8]| {
+            let response = Response {
+                id: request.id,
+                data: data.to_vec(),
+                code: ErrorCode::NoError as i32,
+            };
+            conn.write_frame(MessageType::Response, &response.encode_to_vec())
+                .unwrap();
+        };
+
+        // 第一条读请求到了以后，先让测试线程真正按下暂停，再回响应。
+        let Some(first_request) = read_request(&mut conn) else {
+            return;
+        };
+        request_tx.send(()).unwrap();
+        let _ = go_rx.recv_timeout(Duration::from_secs(2));
+        let first_data = if first_request.name == "first.txt" {
+            &first_peer
+        } else {
+            panic!("unexpected request: {}", first_request.name);
+        };
+        answer(&mut conn, &first_request, first_data);
+
+        // 第二条读请求是在暂停期间由引擎继续服务的。
+        let Some(second_request) = read_request(&mut conn) else {
+            return;
+        };
+        let second_data = if second_request.name == "second.txt" {
+            &second_peer
+        } else {
+            panic!("unexpected request: {}", second_request.name);
+        };
+        answer(&mut conn, &second_request, second_data);
+
+        // 两条读都在暂停期间完成后，再对端推来一个新文件。
+        thread::sleep(Duration::from_millis(120));
+        conn.write_frame(MessageType::IndexUpdate, &update.encode_to_vec())
+            .unwrap();
+        update_tx.send(()).unwrap();
+
+        // 一直陪到引擎结束（Close / EOF）。
+        loop {
+            match conn.read_frame() {
+                Ok(frame) if frame.message_type == MessageType::Close => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    request_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("引擎启动后应该发起第一次读块请求");
+    pause.store(true, Ordering::Relaxed);
+    go_tx.send(()).unwrap();
+
+    // 暂停不影响按需读：第一条（按下暂停时正在进行）和第二条（暂停后新发起的读）
+    // 都应该拿到内容。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fs::read(b.root.join("first.txt")).ok().as_deref() != Some(first.as_slice())
+        || fs::read(b.root.join("second.txt")).ok().as_deref() != Some(second.as_slice())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "暂停期间读取占位符仍应按需水合完成"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(pause.load(Ordering::Relaxed));
+
+    update_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("对端应发送 IndexUpdate");
+    // 给引擎足够时间读到这帧；如果暂停没生效，此时占位符已经建出来了。
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        !b.root.join("new.txt").exists(),
+        "暂停期间不应处理对端 IndexUpdate 去创建新占位符"
+    );
+
+    pause.store(false, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !b.root.join("new.txt").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "恢复后应补处理暂停期间攒下的 IndexUpdate"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let (host, report) = b_thread.join().unwrap();
+    peer.join().unwrap();
+
+    assert_eq!(report.hydrations, 2, "两次读取都应在暂停期间完成");
+    assert_eq!(host.failed, 0);
+    assert!(host.created.contains(&"first.txt".to_owned()), "{:?}", host.created);
+    assert!(host.created.contains(&"second.txt".to_owned()), "{:?}", host.created);
+    assert!(host.created.contains(&"new.txt".to_owned()), "{:?}", host.created);
+    assert_eq!(fs::read(b.root.join("first.txt")).unwrap(), first);
+    assert_eq!(fs::read(b.root.join("second.txt")).unwrap(), second);
+    assert_eq!(
+        fs::metadata(b.root.join("new.txt")).unwrap().len(),
+        arrived.len() as u64
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_mount_quit_aborts_slow_fetch() {
+    use prost::Message;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    use stc_folder::engine::HydrationProgress;
+    use stc_protocol::messages::{
+        BlockInfo, ClusterConfig, FileInfoType, Folder, FolderType, Index, MessageType, Request,
+    };
+
+    let base = temp_base("mount-quit");
+    let b = make_side(&base, "b");
+    let fake = DeviceIdentity::generate().unwrap();
+    let fake_id = fake.device_id();
+    let b_device = b.identity.device_id();
+
+    let data = b"slow block that never arrives".to_vec();
+    let len = data.len() as i64;
+    let file = FileInfo {
+        name: "slow.txt".to_owned(),
+        size: len,
+        modified_s: 1_700_000_000,
+        modified_by: 1,
+        sequence: 1,
+        blocks: vec![BlockInfo {
+            hash: Sha256::digest(&data).to_vec(),
+            offset: 0,
+            size: i32::try_from(data.len()).unwrap(),
+        }],
+        r#type: FileInfoType::File as i32,
+        block_size: i32::try_from(data.len()).unwrap(),
+        no_permissions: true,
+        ..Default::default()
+    };
+    let index = Index {
+        folder: FOLDER.to_owned(),
+        files: vec![file],
+        last_sequence: 1,
+    };
+    let cluster = ClusterConfig {
+        folders: vec![Folder {
+            id: FOLDER.to_owned(),
+            label: "quit".to_owned(),
+            r#type: FolderType::SendReceive as i32,
+            ..Default::default()
+        }],
+        secondary: false,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let quit = Arc::new(AtomicBool::new(false));
+    let progress: Arc<Mutex<Option<HydrationProgress>>> = Arc::new(Mutex::new(None));
+    let (request_tx, request_rx) = mpsc::channel::<()>();
+
+    let b_quit = Arc::clone(&quit);
+    let b_progress = Arc::clone(&progress);
+    let b_identity = b.identity.clone();
+    let b_dir = b.dir.clone();
+    let b_root = b.root.clone();
+    let b_thread = thread::spawn(move || {
+        let conn = connect(&addr, &b_identity, Some(fake_id)).unwrap();
+        let store = IndexStore::open(&b_dir.join("index.db")).unwrap();
+        let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &b_root, b_identity.device_id());
+        sync.enable_placeholder_mode();
+        sync.set_control_flags(Arc::new(AtomicBool::new(false)), b_quit);
+        sync.set_progress_slot(b_progress);
+        let mut host = make_cache_host(
+            b_root.clone(),
+            VecDeque::from([fetch_job("slow.txt", len)]),
+            Vec::new(),
+        );
+        let report = sync
+            .run_mount(
+                &mut host,
+                Duration::from_millis(200),
+                Some(Duration::from_secs(5)),
+            )
+            .unwrap();
+        (host, report)
+    });
+
+    let peer = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut conn = accept(tcp, &fake, Some(b_device)).unwrap();
+        let _ = conn.read_cluster_config().unwrap();
+        conn.send_cluster_config(&cluster).unwrap();
+        conn.write_frame(MessageType::Index, &index.encode_to_vec())
+            .unwrap();
+        // 收到块请求后故意不回，等引擎的退出标志中止这次水合。
+        loop {
+            let frame = conn.read_frame().unwrap();
+            if frame.message_type == MessageType::Request {
+                let _ = Request::decode(frame.payload.as_slice()).unwrap();
+                request_tx.send(()).unwrap();
+                break;
+            }
+            if frame.message_type == MessageType::Close {
+                return;
+            }
+        }
+        loop {
+            match conn.read_frame() {
+                Ok(frame) if frame.message_type == MessageType::Close => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    request_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("引擎应该先发起块请求");
+    let started = Instant::now();
+    quit.store(true, Ordering::Relaxed);
+    let (host, report) = b_thread.join().unwrap();
+    let elapsed = started.elapsed();
+    peer.join().unwrap();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "退出应能中止慢块等待，实际用了 {elapsed:?}"
+    );
+    assert_eq!(report.hydrations, 1);
+    assert_eq!(host.failed, 1, "退出时中止的水合要向宿主报告失败");
+    assert!(host.transferred.is_empty());
+    assert!(
+        progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none(),
+        "退出时进度槽必须清空"
+    );
 
     let _ = fs::remove_dir_all(&base);
 }

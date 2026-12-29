@@ -3,7 +3,7 @@
 SyncTClient 的跨平台下一代：一个自己实现 BEP 的 Syncthing 扩展客户端。
 
 > 状态：早期开发。已有协议原语、设备身份、握手、双向同步（`stc-sync`），以及 Windows 上的
-> Cloud Files 占位符 + 按需取回（`stc-mount`）。对官方 Syncthing v2.2.0 实测。
+> Cloud Files 占位符 + 按需取回 + 最小托盘（`stc-mount`）。对官方 Syncthing v2.2.0 实测。
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 逻辑结构、边界、不变量
 - [docs/SCOPE.md](docs/SCOPE.md) — v0.1 范围与里程碑
@@ -14,6 +14,8 @@ crates/
   stc-protocol/   BEP 的纯逻辑原语：设备 ID、版本向量、块列表、消息与线格式
   stc-identity/   设备证书与 BEP 的 TLS 配置
   stc-transport/  TCP + TLS + Hello + ClusterConfig
+  stc-folder/     同步引擎：扫描、索引、拉取/校验、占位符水合与缓存
+  stc-winfs/      Windows Cloud Files 适配器、托盘、`stc-mount` 入口
 ```
 
 ## 试一下握手
@@ -33,7 +35,7 @@ cargo run -p stc-folder --bin stc-sync -- --addr 127.0.0.1:22000 --dir <身份�
 
 ```powershell
 cargo run -p stc-winfs --bin stc-mount -- --addr 127.0.0.1:22000 --dir <身份目录> `
-  --folder <文件夹ID> --path <本地目录> --seconds 60 [--cache-mb 100]
+  --folder <文件夹ID> --path <本地目录> --seconds 60 [--cache-mb 100] [--tray]
 ```
 
 挂上之后窗口里的文件是占位符（`Offline` / `RecallOnDataAccess` 属性）；第一次读它才向对端
@@ -51,6 +53,19 @@ cargo run -p stc-winfs --bin stc-mount -- --addr 127.0.0.1:22000 --dir <身份�
 「始终保留在此设备上」「释放空间」两个标准右键；WinRT 注册失败才退回 `CfRegisterSyncRoot`
 （只有占位符/水合，没有 Explorer 集成）。「释放空间」只是把文件标成 `UNPINNED`——真正脱水由引擎
 看到「已水合 + UNPINNED」之后做（先过驱逐证明；watcher 发现属性变化，5 秒兜底扫盘）。反过来，点了「始终保留」的占位符会主动 `CfHydratePlaceholder` 拉内容。
+
+### 托盘与暂停（`--tray`）
+
+加 `--tray` 会显示一个系统托盘图标（不加则保持纯控制台）：
+
+- 双击图标打开同步文件夹；右键菜单有当前状态、**暂停/恢复同步**、打开同步文件夹、退出。
+- tooltip 显示空闲 / 水合进度（`水合 <文件名> <百分比>`，按文件已水合字节计算）/ `已暂停同步`。
+- **暂停的语义**：停止后台同步——扫描、上传与纳管、对端索引处理（新建/更新占位符）、固定水合、
+  驱逐；暂停期间对端新索引先存着，恢复后补处理。**读取占位符不受暂停影响**：已经开始的读和暂停后
+  新发起的按需水合都会继续从对端取块，不会把资源管理器挂住。
+- 托盘「退出」会通知引擎收尾（中止正在进行的读请求、断开连接、保留同步根注册）并清理图标。
+- 当前限制：一个进程只支持单文件夹托盘，没有独立设置界面或开机自启；Explorer 重启后图标不会自动
+  重建（需要重启 `stc-mount`）。
 
 ## 许可证
 
