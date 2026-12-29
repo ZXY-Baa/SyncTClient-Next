@@ -206,6 +206,9 @@ struct FakeHost {
     hydrated: Vec<String>,
     /// 重启后模拟占位符实际落在盘上的区间（引擎用 on_disk_ranges 查询）。
     on_disk: HashMap<String, Vec<(i64, i64)>>,
+    /// 模拟真实 CFAPI：transfer 交付的区间自动计入 on_disk（用于刷新账本的测试）。
+    /// 默认 false，测试可只通过 on_disk 预置区间来模拟平台丢弃了部分数据。
+    auto_track_disk: bool,
     /// 引擎上报过的进度：name → (total, done)。用来检查等慢块时的心跳。
     progress: Vec<(String, i64, i64)>,
 }
@@ -248,6 +251,12 @@ impl PlaceholderHost for FakeHost {
 
     fn transfer(&mut self, job: &FetchJob, offset: i64, data: &[u8]) {
         self.transferred.push((job.name.clone(), offset, data.to_vec()));
+        if self.auto_track_disk {
+            self.on_disk
+                .entry(job.name.clone())
+                .or_default()
+                .push((offset, offset + data.len() as i64));
+        }
         // 把水合出来的字节真的写进文件：冲突测试要在此基础上做本地编辑。
         // 真实 CFAPI 水合不改 mtime，这里也保住原 mtime（驱逐证明要核对它）。
         use std::io::{Seek, SeekFrom, Write};
@@ -286,7 +295,20 @@ impl PlaceholderHost for FakeHost {
     }
 
     fn on_disk_ranges(&self, name: &str) -> Option<Vec<(i64, i64)>> {
-        self.on_disk.get(name).cloned()
+        let ranges = self.on_disk.get(name)?;
+        let mut sorted = ranges.clone();
+        sorted.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::new();
+        for (start, end) in sorted {
+            if let Some(last) = merged.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        Some(merged)
     }
 
     fn dehydrate(&mut self, name: &str) -> Result<(), String> {
@@ -413,6 +435,7 @@ fn loopback_placeholder_mode_hydrates_on_demand() {
             dehydrated: Vec::new(),
             hydrated: Vec::new(),
             on_disk: HashMap::new(),
+            auto_track_disk: false,
             progress: Vec::new(),
         };
 
@@ -469,6 +492,7 @@ fn make_cache_host(
         dehydrated: Vec::new(),
         hydrated: Vec::new(),
         on_disk: HashMap::new(),
+        auto_track_disk: false,
         progress: Vec::new(),
     }
 }
@@ -1488,6 +1512,8 @@ fn loopback_startup_restores_partial_ranges_and_completes() {
     host2
         .on_disk
         .insert("big.bin".to_owned(), vec![(0, 131_072)]);
+    // 真实 CFAPI 会把交付的块持久化进 ON_DISK；让假宿主也随交付增长。
+    host2.auto_track_disk = true;
     // 占位符是上一轮建的；假宿主用 created 判断“这个文件现在存在”。
     host2.created.push("big.bin".to_owned());
     let (sync2, host2, report2) = placeholder_round_with(&a, &b, host2, |_| {});
@@ -1504,6 +1530,43 @@ fn loopback_startup_restores_partial_ranges_and_completes() {
         big,
         "两轮交付的块拼起来应与源文件一致"
     );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_hydration_ledger_prefers_on_disk_ranges() {
+    let base = temp_base("ondisk-ledger");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(a.root.join("big.bin"), &big).unwrap();
+
+    let mut host = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([fetch_job("big.bin", 300_000)]),
+        Vec::new(),
+    );
+    // 假装平台只把第一块真正留在盘上（例如后台/额外多交付的部分被丢弃）。
+    host.on_disk
+        .insert("big.bin".to_owned(), vec![(0, 131_072)]);
+    let (sync, host, report) = placeholder_round_with(&a, &b, host, |_| {});
+
+    assert_eq!(report.hydrations, 1);
+    assert_eq!(host.failed, 0);
+    let delivered: i64 = host
+        .transferred
+        .iter()
+        .map(|(_, _, data)| data.len() as i64)
+        .sum();
+    assert_eq!(delivered, 300_000, "引擎确实交付了整文件");
+    assert_eq!(
+        sync.hydrated_bytes(),
+        131_072,
+        "账本必须按 ON_DISK 区间刷新，不能按交付块累加成 300000"
+    );
+    assert!(!sync.is_fully_hydrated("big.bin"));
 
     let _ = fs::remove_dir_all(&base);
 }

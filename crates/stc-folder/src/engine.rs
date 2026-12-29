@@ -707,7 +707,7 @@ impl FolderSync {
             ($($arg:tt)*) => {{
                 println!("[水合] {}：{}", job.name, format_args!($($arg)*));
                 host.fail(job, start, total);
-                self.record_hydration(&job.name, file_size, &delivered);
+                self.finish_hydration(host, &job.name, file_size, &delivered);
                 return Ok(());
             }};
         }
@@ -749,7 +749,7 @@ impl FolderSync {
 
             loop {
                 if host.is_cancelled(job) {
-                    self.record_hydration(&job.name, file_size, &delivered);
+                    self.finish_hydration(host, &job.name, file_size, &delivered);
                     println!("[水合] {}：取消了", job.name);
                     return Ok(());
                 }
@@ -893,7 +893,7 @@ impl FolderSync {
             }
         }
 
-        let complete = self.record_hydration(&job.name, file_size, &delivered);
+        let complete = self.finish_hydration(host, &job.name, file_size, &delivered);
         let have = self.hydrated.get(&job.name).map_or(0, HydratedFile::bytes);
         if done >= total && complete {
             println!("[水合] {} 完成（{done}/{total} B）", job.name);
@@ -912,6 +912,36 @@ impl FolderSync {
             );
         }
         Ok(())
+    }
+
+    /// 一次水合结束（成功/取消/失败）后更新账本：
+    ///
+    /// 优先用 Windows 的 `CF_PLACEHOLDER_RANGE_INFO_ONDISK` 实际区间重建该文件的账本——Progressive
+    /// 后台预取多交付的块不一定被平台持久化，按交付块累加会虚高。查询不可用/失败时（测试宿主、
+    /// 非 CFAPI）退回按交付区间累加。
+    fn finish_hydration(
+        &mut self,
+        host: &dyn PlaceholderHost,
+        name: &str,
+        file_size: i64,
+        delivered: &[(i64, i64)],
+    ) -> bool {
+        let Some(ranges) = host.on_disk_ranges(name) else {
+            return self.record_hydration(name, file_size, delivered);
+        };
+        let now = now_millis();
+        let size = file_size.max(0);
+        let mut entry = HydratedFile::empty(size, now);
+        for (start, end) in ranges {
+            entry.add(start, end);
+        }
+        let complete = entry.is_complete();
+        if entry.bytes() == 0 && !complete {
+            self.hydrated.remove(name);
+        } else {
+            self.hydrated.insert(name.to_owned(), entry);
+        }
+        complete
     }
 
     /// 把本次实际交付的区间记进水合账本；返回文件是否已经完整水合。

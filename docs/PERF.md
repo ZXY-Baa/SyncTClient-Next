@@ -290,6 +290,7 @@ CPU 与正确性：
 
 - Windows 给的 `OptionalFileOffset/OptionalLength`（“尚未水合的整段区间”提示）目前没有利用；只按 `Required` 范围取块。
   Progressive 后台补齐靠平台后续小回调逐页推进（每次我们仍按块交付）；顺序读仍很快，但回调数较多，可后续做有上限的预取优化。
-- 进程内水合账本可能把平台随后丢弃的后台预取块算进去；重启按 `CfGetPlaceholderRangeInfo(ONDISK)` 校准。
-  改名/移动与上传后纳管的真机验证记录在 `docs/SCOPE.md`（2026-12-30）。
+- 水合结束后按 `CfGetPlaceholderRangeInfo(ONDISK)` 刷新账本（启动对账同样；查询失败退回交付区间）；
+  真机保持句柄读取 4 KiB 让后台预取把 32 MiB 补齐后，进程内账本与重启恢复一致（33554432 B）。
+  改名/移动、上传后纳管与账本刷新的验证记录在 `docs/SCOPE.md`（2026-12-30）。
 - 多条 `FETCH_DATA` 仍按文件串行（同之前的跨文件并发评估）。
