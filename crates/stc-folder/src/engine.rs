@@ -1189,7 +1189,7 @@ impl FolderSync {
                                 HydratedFile::full(local.size.max(0), now_millis()),
                             );
                         }
-                        println!("[纳管] {name}：上传完成，占位符已标回 in-sync");
+                        println!("[纳管] {name}：对端版本已确认，占位符已标回 in-sync");
                     } else {
                         self.hydrated.insert(
                             name.clone(),
