@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 
 use stc_protocol::DeviceId;
 use stc_protocol::messages::{
-    Close, ClusterConfig, Device, ErrorCode, FileInfo, FileInfoType, Folder, FolderType, Index,
-    IndexUpdate, MessageType, Ping, Request, Response, Vector,
+    BlockInfo, Close, ClusterConfig, Device, ErrorCode, FileInfo, FileInfoType, Folder, FolderType,
+    Index, IndexUpdate, MessageType, Ping, Request, Response, Vector,
 };
 use stc_protocol::version_vector::{VersionOrder, VersionVector};
 use stc_protocol::wire::Frame;
@@ -40,6 +40,10 @@ pub struct FetchJob {
     /// CFAPI 的 TransferKey / ConnectionKey，原样交回去
     pub transfer_key: i64,
     pub connection_key: i64,
+    /// Windows `FETCH_DATA` 的 Optional 范围提示起点；没有提示时长度为 0。
+    pub optional_offset: i64,
+    /// Optional 范围提示长度；0 = 没有提示，负数（`CF_EOF`）表示到文件末尾。
+    pub optional_length: i64,
 }
 
 /// 当前正在进行的按需水合进度（托盘等 UI 读取）。
@@ -77,6 +81,13 @@ const BLOCK_PIPELINE_DEPTH: usize = 8;
 const BLOCK_PIPELINE_BYTES: i64 = 16 * 1024 * 1024;
 /// 水合时一次 `CfExecute(TRANSFER_DATA)` 最多合并多少字节。
 const FETCH_TRANSFER_CHUNK: usize = 4 * 1024 * 1024;
+/// Optional 预取上限：一次 `FETCH_DATA` 回调里最多额外预取多少字节（按整块、4 KiB 对齐）。
+const OPTIONAL_PREFETCH_MAX_BYTES: i64 = 2 * 1024 * 1024;
+/// 只有 required 区间不超过这个值时才利用 Optional 预取。
+///
+/// Windows 对大范围顺序读本来就按大段（实测约 4 MiB）下发 required；此时再预取会与已经排队的
+/// required 回调重叠，反而重复下载。预取主要针对小范围读触发的后续小回调。
+const OPTIONAL_PREFETCH_MAX_REQUIRED_BYTES: i64 = 512 * 1024;
 
 /// 占位符宿主：CFAPI 适配器实现它，引擎只认这个接口。
 pub trait PlaceholderHost {
@@ -247,6 +258,114 @@ impl HydratedFile {
     }
 }
 
+/// Optional 预取计划：按整块选出的块下标、总字节数和提示范围。
+#[derive(Debug, Clone)]
+struct PrefetchPlan {
+    positions: Vec<usize>,
+    bytes: i64,
+    hint_start: i64,
+    hint_end: i64,
+}
+
+fn optional_prefetch_allowed(required_total: i64) -> bool {
+    required_total > 0 && required_total <= OPTIONAL_PREFETCH_MAX_REQUIRED_BYTES
+}
+
+/// 根据 Windows 的 Optional 提示挑选要额外预取的块。
+///
+/// 约束：
+/// - 只选 required 最后一块之后、完整落在 Optional 提示内的块（不拆块、不越过提示末尾）；
+/// - 跳过账本里已经完整水合的块；
+/// - 总字节数不超过 `max_bytes`（整块预算，放不下下一块就停）。
+fn plan_optional_prefetch(
+    blocks: &[BlockInfo],
+    required_positions: &[usize],
+    optional_offset: i64,
+    optional_length: i64,
+    file_size: i64,
+    baseline_ranges: &[(i64, i64)],
+    max_bytes: i64,
+) -> Option<PrefetchPlan> {
+    if optional_length == 0 || file_size <= 0 || max_bytes <= 0 {
+        return None;
+    }
+    let file_size = file_size.max(0);
+    let hint_start = optional_offset.clamp(0, file_size);
+    let hint_end = if optional_length < 0 {
+        file_size
+    } else {
+        optional_offset
+            .saturating_add(optional_length)
+            .clamp(0, file_size)
+    };
+    if hint_end <= hint_start {
+        return None;
+    }
+
+    let required_last_end = required_positions
+        .iter()
+        .filter_map(|&position| blocks.get(position))
+        .map(|block| block.offset + i64::from(block.size))
+        .max()
+        .unwrap_or(0);
+    // Optional 提示可能从 required 区间内部开始；required 最后一块已经整块交付，
+    // 预取从它之后开始。
+    let lower = hint_start.max(required_last_end);
+    if lower >= hint_end {
+        return None;
+    }
+
+    let mut plan = PrefetchPlan {
+        positions: Vec::new(),
+        bytes: 0,
+        hint_start,
+        hint_end,
+    };
+    for (position, block) in blocks.iter().enumerate() {
+        if required_positions.contains(&position) {
+            continue;
+        }
+        let block_start = block.offset;
+        let block_end = block_start + i64::from(block.size);
+        if block_start < lower || block_end > hint_end {
+            continue;
+        }
+        if baseline_ranges
+            .iter()
+            .any(|&(start, end)| start <= block_start && end >= block_end)
+        {
+            continue;
+        }
+        let block_bytes = i64::from(block.size);
+        if block_bytes <= 0 {
+            continue;
+        }
+        if plan.bytes + block_bytes > max_bytes {
+            break;
+        }
+        plan.positions.push(position);
+        plan.bytes += block_bytes;
+        if plan.bytes >= max_bytes {
+            break;
+        }
+    }
+    (!plan.positions.is_empty()).then_some(plan)
+}
+
+/// 一次块拉取阶段（required 或 optional 预取）的结果。
+struct RangeFetch {
+    delivered: Vec<(i64, i64)>,
+    delivered_bytes: i64,
+    outcome: RangeOutcome,
+}
+
+enum RangeOutcome {
+    Completed,
+    Cancelled,
+    Quit,
+    Failed(String),
+}
+
 /// 一个文件夹的同步状态。
 pub struct FolderSync {
     conn: Connection,
@@ -297,6 +416,10 @@ pub struct FolderSync {
     progress_slot: Option<Arc<Mutex<Option<HydrationProgress>>>>,
     /// 暂停期间收到的对端帧（Request / Index / IndexUpdate），恢复后按顺序处理。
     paused_frames: VecDeque<Frame>,
+    /// 粗粒度顺序读检测：同一文件上一个 FETCH_DATA 的 required 是否是大范围（>阈值）。
+    /// Windows 的大范围顺序读中间可能夹一个 4 KiB 小回调；用它避免在这类小回调上启动
+    /// Optional 预取，否则会和已经排队的下一条大 required 回调重叠、重复下载。
+    last_required_large: HashSet<String>,
 }
 
 impl FolderSync {
@@ -342,6 +465,7 @@ impl FolderSync {
             quit_flag: None,
             progress_slot: None,
             paused_frames: VecDeque::new(),
+            last_required_large: HashSet::new(),
         }
     }
 
@@ -782,12 +906,15 @@ impl FolderSync {
         }
         Ok(())
     }
-    /// 处理一条水合请求：把覆盖要的区间的块向对端要回来，逐块校验后交给 host。
+
     /// 处理一条水合请求：把覆盖要的区间的块向对端要回来，逐块校验后交给 host。
     ///
-    /// 块请求按窗口流水线发送（多块在途），响应按 id 对应回块；收到的块先按文件顺序
-    /// 攒成连续段，再合并交给 Windows。这样对端准备下一块时本地可以校验/传输当前块，
-    /// 也把多次 `CfExecute(TRANSFER_DATA)` 合并成更少的调用。
+    /// required 区间先按窗口流水线取完并交付（Windows 的待处理 IO 这时就能完成）；
+    /// 若 FETCH_DATA 带了 Optional 提示，再在同一个回调里对提示范围做有上限的预取。
+    /// 预取失败/取消只放弃预取，不影响已经交付的 required 读取。块请求按窗口流水线发送
+    /// （多块在途），响应按 id 对应回块；收到的块先按文件顺序攒成连续段，再合并交给
+    /// Windows。这样对端准备下一块时本地可以校验/传输当前块，也把多次
+    /// `CfExecute(TRANSFER_DATA)` 合并成更少的调用。
     fn serve_fetch(
         &mut self,
         job: &FetchJob,
@@ -808,8 +935,7 @@ impl FolderSync {
 
         self.report.hydrations += 1;
         println!("[水合] {} [{start}..{end})", job.name);
-        let total = end - start;
-        let mut done: i64 = 0;
+        let required_total = end - start;
         let baseline_hydrated = self
             .hydrated
             .get(&job.name)
@@ -820,26 +946,9 @@ impl FolderSync {
             done: baseline_hydrated,
             total: file_size,
         }));
-        // 本次实际交给 Windows 的字节区间（块合并后交付，可能比请求的区间大）。
-        let mut delivered: Vec<(i64, i64)> = Vec::new();
-        // Windows 的 FETCH_DATA 回调 60 秒收不到任何进度会失败。等慢块时读超时
-        // （200ms）会不停回来，就在事件循环里按 fetch_heartbeat 补报当前进度。
-        let heartbeat = self.fetch_heartbeat;
-        let mut last_report = Instant::now();
 
-        // 本次水合失败：告诉 Windows、把已交付的区间记账，然后结束。
-        macro_rules! abort_fetch {
-            ($($arg:tt)*) => {{
-                println!("[水合] {}：{}", job.name, format_args!($($arg)*));
-                self.set_progress(None);
-                host.fail(job, start, total);
-                self.finish_hydration(host, &job.name, file_size, &delivered);
-                return Ok(());
-            }};
-        }
-
-        // 覆盖请求区间的块（按文件顺序）。
-        let block_positions: Vec<usize> = peer_file
+        // 覆盖 required 区间的块（按文件顺序）。
+        let required_positions: Vec<usize> = peer_file
             .blocks
             .iter()
             .enumerate()
@@ -850,192 +959,118 @@ impl FolderSync {
             .map(|(position, _)| position)
             .collect();
 
-        if !block_positions.is_empty() {
-            let mut next_send = 0usize;
-            let mut next_transfer = 0usize;
-            let mut in_flight_bytes: i64 = 0;
-            let mut outstanding: HashMap<i32, usize> = HashMap::new();
-            let mut received: HashMap<usize, Vec<u8>> = HashMap::new();
-            let mut ready_buf: Vec<u8> = Vec::with_capacity(FETCH_TRANSFER_CHUNK);
-            let mut ready_offset: i64 = 0;
-            // 把已经攒好的连续数据交付给 Windows，并记进账本。
-            macro_rules! flush_ready {
-                () => {{
-                    if !ready_buf.is_empty() {
-                        let offset = ready_offset;
-                        let len = ready_buf.len() as i64;
-                        host.transfer(job, offset, &ready_buf);
-                        delivered.push((offset.max(0), (offset + len).min(file_size)));
-                        done = (done + len).min(total);
-                        host.progress(job, total, done);
-                        self.set_progress(Some(HydrationProgress {
-                            name: job.name.clone(),
-                            done: (baseline_hydrated + done).min(file_size),
-                            total: file_size,
-                        }));
-                        ready_buf.clear();
-                    }
-                }};
+        let required = self.fetch_block_range(
+            host,
+            job,
+            &peer_file,
+            &required_positions,
+            "水合",
+            required_total,
+            file_size,
+            baseline_hydrated,
+            0,
+        );
+        let mut delivered = required.delivered;
+        let required_delivered = required.delivered_bytes;
+        let required_reported = required_delivered.min(required_total);
+        match required.outcome {
+            RangeOutcome::Completed => {}
+            RangeOutcome::Cancelled => {
+                self.set_progress(None);
+                self.finish_hydration(host, &job.name, file_size, &delivered);
+                println!("[水合] {}：取消了", job.name);
+                return Ok(());
             }
+            RangeOutcome::Quit => {
+                self.set_progress(None);
+                host.fail(job, start, required_total);
+                self.finish_hydration(host, &job.name, file_size, &delivered);
+                println!("[水合] {}：正在退出", job.name);
+                return Ok(());
+            }
+            RangeOutcome::Failed(error) => {
+                self.set_progress(None);
+                host.fail(job, start, required_total);
+                self.finish_hydration(host, &job.name, file_size, &delivered);
+                println!("[水合] {}：{error}", job.name);
+                return Ok(());
+            }
+        }
 
-            loop {
-                if self.quit_requested() {
-                    abort_fetch!("正在退出");
+        // Optional 预取：只有 required 已经成功交付之后才做，失败/取消不回头影响 required。
+        let baseline_ranges = self
+            .hydrated
+            .get(&job.name)
+            .map(|entry| entry.ranges.clone())
+            .unwrap_or_default();
+        let mut prefetch_done: i64 = 0;
+        // Windows 的大范围顺序读会按大段下发 required，中间可能夹一个 4 KiB 的小回调；
+        // 只要上一个回调是大范围，就先不在这个小回调上预取，避免和下一条大 required 重叠。
+        let small_required = optional_prefetch_allowed(required_total);
+        let previous_was_large = self.last_required_large.contains(&job.name);
+        if small_required {
+            self.last_required_large.remove(&job.name);
+        } else {
+            self.last_required_large.insert(job.name.clone());
+        }
+        let prefetch_plan = if small_required && !previous_was_large {
+            plan_optional_prefetch(
+                &peer_file.blocks,
+                &required_positions,
+                job.optional_offset,
+                job.optional_length,
+                file_size,
+                &baseline_ranges,
+                OPTIONAL_PREFETCH_MAX_BYTES,
+            )
+        } else {
+            None
+        };
+        if let Some(plan) = prefetch_plan {
+            let optional_hint = if job.optional_length < 0 {
+                format!("[{0}..EOF)", plan.hint_start)
+            } else {
+                format!("[{0}..{1})", plan.hint_start, plan.hint_end)
+            };
+            println!(
+                "[预取] {}：Optional {optional_hint}，预取 {} 块 / {} B",
+                job.name,
+                plan.positions.len(),
+                plan.bytes
+            );
+            self.set_progress(Some(HydrationProgress {
+                name: job.name.clone(),
+                done: (baseline_hydrated + required_delivered).min(file_size),
+                total: file_size,
+            }));
+            let prefetch = self.fetch_block_range(
+                host,
+                job,
+                &peer_file,
+                &plan.positions,
+                "预取",
+                plan.bytes,
+                file_size,
+                baseline_hydrated,
+                required_delivered,
+            );
+            prefetch_done = prefetch.delivered_bytes;
+            delivered.extend(prefetch.delivered);
+            match prefetch.outcome {
+                RangeOutcome::Completed => {}
+                RangeOutcome::Cancelled => {
+                    if prefetch_done > 0 {
+                        println!("[预取] {}：取消了（已预取 {prefetch_done} B）", job.name);
+                    }
                 }
-                if host.is_cancelled(job) {
+                RangeOutcome::Failed(error) => {
+                    println!("[预取] {}：失败，忽略（{error}）", job.name);
+                }
+                RangeOutcome::Quit => {
                     self.set_progress(None);
                     self.finish_hydration(host, &job.name, file_size, &delivered);
-                    println!("[水合] {}：取消了", job.name);
+                    println!("[预取] {}：正在退出", job.name);
                     return Ok(());
-                }
-
-                // 维持窗口：在途数量 / 字节没到上限就继续发下一块。
-                while next_send < block_positions.len()
-                    && outstanding.len() < BLOCK_PIPELINE_DEPTH
-                {
-                    let position = block_positions[next_send];
-                    let block = &peer_file.blocks[position];
-                    let block_bytes = i64::from(block.size);
-                    if in_flight_bytes > 0
-                        && in_flight_bytes + block_bytes > BLOCK_PIPELINE_BYTES
-                    {
-                        break;
-                    }
-                    let id = self.next_request_id;
-                    self.next_request_id = self.next_request_id.wrapping_add(1);
-                    let request = Request {
-                        id,
-                        folder: self.folder_id.clone(),
-                        name: job.name.clone(),
-                        offset: block.offset,
-                        size: block.size,
-                        hash: block.hash.clone(),
-                        from_temporary: false,
-                        block_no: i32::try_from(position).unwrap_or(0),
-                    };
-                    if let Err(e) = self
-                        .conn
-                        .write_frame(MessageType::Request, &request.encode_to_vec())
-                    {
-                        abort_fetch!("取块失败 {e}");
-                    }
-                    outstanding.insert(id, position);
-                    in_flight_bytes += block_bytes;
-                    next_send += 1;
-                }
-
-                if last_report.elapsed() >= heartbeat {
-                    host.progress(job, total, done);
-                    println!("[水合] {}：仍在等块（{done}/{total} B，心跳）", job.name);
-                    last_report = Instant::now();
-                }
-
-                let frame = match self.conn.read_frame() {
-                    Ok(frame) => frame,
-                    Err(TransportError::Io(e))
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => abort_fetch!("取块失败 {e}"),
-                };
-
-                match frame.message_type {
-                    MessageType::Response => {
-                        let response = match Response::decode(frame.payload.as_slice()) {
-                            Ok(response) => response,
-                            Err(e) => abort_fetch!("取块失败 {e}"),
-                        };
-                        let Some(position) = outstanding.remove(&response.id) else {
-                            // 可能是已取消/失败的那次请求留下的响应。
-                            continue;
-                        };
-                        in_flight_bytes -= i64::from(peer_file.blocks[position].size);
-                        if response.code != ErrorCode::NoError as i32 {
-                            abort_fetch!(
-                                "对端拒绝请求 {}：错误码 {}",
-                                response.id,
-                                response.code
-                            );
-                        }
-                        let block = &peer_file.blocks[position];
-                        let digest: [u8; 32] = Sha256::digest(&response.data).into();
-                        if response.data.len() != block.size as usize
-                            || digest.as_slice() != block.hash.as_slice()
-                        {
-                            abort_fetch!("块 {position} 校验不过");
-                        }
-                        received.insert(position, response.data);
-
-                        let mut flushed = false;
-                        // 按文件顺序把已到的连续块攒进 ready_buf；到阈值就交付。
-                        while next_transfer < block_positions.len() {
-                            let position = block_positions[next_transfer];
-                            let Some(data) = received.remove(&position) else {
-                                break;
-                            };
-                            let block = &peer_file.blocks[position];
-                            if !ready_buf.is_empty()
-                                && block.offset != ready_offset + ready_buf.len() as i64
-                            {
-                                flush_ready!();
-                                flushed = true;
-                            }
-                            if ready_buf.is_empty() {
-                                ready_offset = block.offset;
-                            }
-                            ready_buf.extend_from_slice(&data);
-                            next_transfer += 1;
-                            if ready_buf.len() >= FETCH_TRANSFER_CHUNK {
-                                flush_ready!();
-                                flushed = true;
-                            }
-                        }
-
-                        if next_transfer == block_positions.len()
-                            && outstanding.is_empty()
-                            && received.is_empty()
-                        {
-                            flush_ready!();
-                            break;
-                        }
-                        if flushed {
-                            last_report = Instant::now();
-                        }
-                    }
-                    MessageType::Request => {
-                        if self.pause_requested() {
-                            self.paused_frames.push_back(frame);
-                            continue;
-                        }
-                        if let Err(e) = self.serve_request_mount(&frame.payload, host) {
-                            abort_fetch!("取块失败 {e}");
-                        }
-                    }
-                    MessageType::Index | MessageType::IndexUpdate => {
-                        if self.pause_requested() {
-                            self.paused_frames.push_back(frame);
-                            continue;
-                        }
-                        if let Err(e) = self.handle(&frame) {
-                            abort_fetch!("取块失败 {e}");
-                        }
-                    }
-                    MessageType::Ping => {
-                        if let Err(e) = self
-                            .conn
-                            .write_frame(MessageType::Ping, &Ping {}.encode_to_vec())
-                        {
-                            abort_fetch!("取块失败 {e}");
-                        }
-                    }
-                    MessageType::Close => {
-                        abort_fetch!("对端在等回答时关闭了连接");
-                    }
-                    _ => {}
                 }
             }
         }
@@ -1043,23 +1078,267 @@ impl FolderSync {
         self.set_progress(None);
         let complete = self.finish_hydration(host, &job.name, file_size, &delivered);
         let have = self.hydrated.get(&job.name).map_or(0, HydratedFile::bytes);
-        if done >= total && complete {
-            println!("[水合] {} 完成（{done}/{total} B）", job.name);
+        let prefetch_note = if prefetch_done > 0 {
+            format!("，预取 {prefetch_done} B")
+        } else {
+            String::new()
+        };
+        if required_reported >= required_total && complete {
+            println!(
+                "[水合] {} 完成（{required_reported}/{required_total} B{prefetch_note}）",
+                job.name
+            );
             self.pin_hydrate_requested.remove(&job.name);
             self.user_release_pending.remove(&job.name);
             host.clear_unpinned(&job.name);
-        } else if done >= total {
+        } else if required_reported >= required_total {
             println!(
-                "[水合] {} 本次区间完成（{done}/{total} B），文件仍部分水合（{have}/{file_size} B）",
+                "[水合] {} 本次区间完成（{required_reported}/{required_total} B{prefetch_note}），文件仍部分水合（{have}/{file_size} B）",
                 job.name
             );
         } else {
             println!(
-                "[水合] {} 本次交付 {done}/{total} B，文件仍部分水合（{have}/{file_size} B）",
+                "[水合] {} 本次交付 {required_reported}/{required_total} B{prefetch_note}，文件仍部分水合（{have}/{file_size} B）",
                 job.name
             );
         }
         Ok(())
+    }
+
+    /// 拉取一组块并交付给宿主；required 和 Optional 预取两个阶段共用。
+    ///
+    /// 返回实际交付的区间/字节数和阶段结果；`host.fail`、账本收尾由 `serve_fetch` 决定，
+    /// 这样预取失败可以只是放弃预取，不会把已经成功的 required 读取判成失败。
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_block_range(
+        &mut self,
+        host: &mut dyn PlaceholderHost,
+        job: &FetchJob,
+        peer_file: &FileInfo,
+        block_positions: &[usize],
+        label: &str,
+        total: i64,
+        file_size: i64,
+        file_baseline: i64,
+        file_done_before: i64,
+    ) -> RangeFetch {
+        let mut delivered: Vec<(i64, i64)> = Vec::new();
+        let mut delivered_bytes: i64 = 0;
+        if block_positions.is_empty() {
+            return RangeFetch {
+                delivered,
+                delivered_bytes,
+                outcome: RangeOutcome::Completed,
+            };
+        }
+
+        let heartbeat = self.fetch_heartbeat;
+        let mut last_report = Instant::now();
+        let mut next_send = 0usize;
+        let mut next_transfer = 0usize;
+        let mut in_flight_bytes: i64 = 0;
+        let mut outstanding: HashMap<i32, usize> = HashMap::new();
+        let mut received: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut ready_buf: Vec<u8> = Vec::with_capacity(FETCH_TRANSFER_CHUNK);
+        let mut ready_offset: i64 = 0;
+
+        macro_rules! fail_phase {
+            ($($arg:tt)*) => {{
+                return RangeFetch {
+                    delivered,
+                    delivered_bytes,
+                    outcome: RangeOutcome::Failed(format!($($arg)*)),
+                };
+            }};
+        }
+        // 把已经攒好的连续数据交付给 Windows，并更新进度。
+        macro_rules! flush_ready {
+            () => {{
+                if !ready_buf.is_empty() {
+                    let offset = ready_offset;
+                    let len = ready_buf.len() as i64;
+                    host.transfer(job, offset, &ready_buf);
+                    delivered.push((offset.max(0), (offset + len).min(file_size)));
+                    delivered_bytes += len;
+                    host.progress(job, total, delivered_bytes.min(total));
+                    self.set_progress(Some(HydrationProgress {
+                        name: job.name.clone(),
+                        done: (file_baseline + file_done_before + delivered_bytes).min(file_size),
+                        total: file_size,
+                    }));
+                    ready_buf.clear();
+                }
+            }};
+        }
+
+        loop {
+            if self.quit_requested() {
+                return RangeFetch {
+                    delivered,
+                    delivered_bytes,
+                    outcome: RangeOutcome::Quit,
+                };
+            }
+            if host.is_cancelled(job) {
+                return RangeFetch {
+                    delivered,
+                    delivered_bytes,
+                    outcome: RangeOutcome::Cancelled,
+                };
+            }
+
+            // 维持窗口：在途数量 / 字节没到上限就继续发下一块。
+            while next_send < block_positions.len() && outstanding.len() < BLOCK_PIPELINE_DEPTH {
+                let position = block_positions[next_send];
+                let block = &peer_file.blocks[position];
+                let block_bytes = i64::from(block.size);
+                if in_flight_bytes > 0 && in_flight_bytes + block_bytes > BLOCK_PIPELINE_BYTES {
+                    break;
+                }
+                let id = self.next_request_id;
+                self.next_request_id = self.next_request_id.wrapping_add(1);
+                let request = Request {
+                    id,
+                    folder: self.folder_id.clone(),
+                    name: job.name.clone(),
+                    offset: block.offset,
+                    size: block.size,
+                    hash: block.hash.clone(),
+                    from_temporary: false,
+                    block_no: i32::try_from(position).unwrap_or(0),
+                };
+                if let Err(e) = self
+                    .conn
+                    .write_frame(MessageType::Request, &request.encode_to_vec())
+                {
+                    fail_phase!("取块失败 {e}");
+                }
+                outstanding.insert(id, position);
+                in_flight_bytes += block_bytes;
+                next_send += 1;
+            }
+
+            if last_report.elapsed() >= heartbeat {
+                let done = delivered_bytes.min(total);
+                host.progress(job, total, done);
+                println!("[{label}] {}：仍在等块（{done}/{total} B，心跳）", job.name);
+                last_report = Instant::now();
+            }
+
+            let frame = match self.conn.read_frame() {
+                Ok(frame) => frame,
+                Err(TransportError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => fail_phase!("取块失败 {e}"),
+            };
+
+            match frame.message_type {
+                MessageType::Response => {
+                    let response = match Response::decode(frame.payload.as_slice()) {
+                        Ok(response) => response,
+                        Err(e) => fail_phase!("取块失败 {e}"),
+                    };
+                    let Some(position) = outstanding.remove(&response.id) else {
+                        // 可能是已取消/失败的那次请求留下的响应。
+                        continue;
+                    };
+                    in_flight_bytes -= i64::from(peer_file.blocks[position].size);
+                    if response.code != ErrorCode::NoError as i32 {
+                        fail_phase!(
+                            "对端拒绝请求 {}：错误码 {}",
+                            response.id,
+                            response.code
+                        );
+                    }
+                    let block = &peer_file.blocks[position];
+                    let digest: [u8; 32] = Sha256::digest(&response.data).into();
+                    if response.data.len() != block.size as usize
+                        || digest.as_slice() != block.hash.as_slice()
+                    {
+                        fail_phase!("块 {position} 校验不过");
+                    }
+                    received.insert(position, response.data);
+
+                    let mut flushed = false;
+                    // 按文件顺序把已到的连续块攒进 ready_buf；到阈值就交付。
+                    while next_transfer < block_positions.len() {
+                        let position = block_positions[next_transfer];
+                        let Some(data) = received.remove(&position) else {
+                            break;
+                        };
+                        let block = &peer_file.blocks[position];
+                        if !ready_buf.is_empty()
+                            && block.offset != ready_offset + ready_buf.len() as i64
+                        {
+                            flush_ready!();
+                            flushed = true;
+                        }
+                        if ready_buf.is_empty() {
+                            ready_offset = block.offset;
+                        }
+                        ready_buf.extend_from_slice(&data);
+                        next_transfer += 1;
+                        if ready_buf.len() >= FETCH_TRANSFER_CHUNK {
+                            flush_ready!();
+                            flushed = true;
+                        }
+                    }
+
+                    if next_transfer == block_positions.len()
+                        && outstanding.is_empty()
+                        && received.is_empty()
+                    {
+                        flush_ready!();
+                        break;
+                    }
+                    if flushed {
+                        last_report = Instant::now();
+                    }
+                }
+                MessageType::Request => {
+                    if self.pause_requested() {
+                        self.paused_frames.push_back(frame);
+                        continue;
+                    }
+                    if let Err(e) = self.serve_request_mount(&frame.payload, host) {
+                        fail_phase!("取块失败 {e}");
+                    }
+                }
+                MessageType::Index | MessageType::IndexUpdate => {
+                    if self.pause_requested() {
+                        self.paused_frames.push_back(frame);
+                        continue;
+                    }
+                    if let Err(e) = self.handle(&frame) {
+                        fail_phase!("取块失败 {e}");
+                    }
+                }
+                MessageType::Ping => {
+                    if let Err(e) = self
+                        .conn
+                        .write_frame(MessageType::Ping, &Ping {}.encode_to_vec())
+                    {
+                        fail_phase!("取块失败 {e}");
+                    }
+                }
+                MessageType::Close => {
+                    fail_phase!("对端在等回答时关闭了连接");
+                }
+                _ => {}
+            }
+        }
+
+        RangeFetch {
+            delivered,
+            delivered_bytes,
+            outcome: RangeOutcome::Completed,
+        }
     }
 
     /// 一次水合结束（成功/取消/失败）后更新账本：
@@ -1121,6 +1400,7 @@ impl FolderSync {
         self.evict_retry.remove(name);
         self.pin_hydrate_requested.remove(name);
         self.user_release_pending.remove(name);
+        self.last_required_large.remove(name);
     }
 
     /// 「始终保留在此设备上」点了之后：PINNED 的占位符要把内容拉下来。
@@ -2248,7 +2528,20 @@ fn now_millis() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{HydratedFile, aligned_fetch_range};
+    use super::{
+        HydratedFile, aligned_fetch_range, optional_prefetch_allowed, plan_optional_prefetch,
+    };
+    use stc_protocol::messages::BlockInfo;
+
+    fn blocks(count: usize) -> Vec<BlockInfo> {
+        (0..count)
+            .map(|index| BlockInfo {
+                hash: vec![index as u8; 32],
+                offset: index as i64 * 131_072,
+                size: 131_072,
+            })
+            .collect()
+    }
 
     #[test]
     fn fetch_range_is_sector_aligned_and_clamped_to_file() {
@@ -2299,5 +2592,87 @@ mod tests {
         let file = HydratedFile::full(0, 1);
         assert!(file.is_complete());
         assert_eq!(file.bytes(), 0);
+    }
+
+    #[test]
+    fn optional_plan_takes_blocks_after_required_up_to_cap() {
+        let blocks = blocks(64);
+        let plan = plan_optional_prefetch(
+            &blocks,
+            &[0],
+            4096,
+            -1,
+            64 * 131_072,
+            &[],
+            4 * 1024 * 1024,
+        )
+        .expect("应能预取");
+        assert_eq!(plan.positions.len(), 32, "上限 4 MiB = 32 个 128 KiB 块");
+        assert_eq!(plan.positions[0], 1);
+        assert_eq!(plan.positions.last(), Some(&32));
+        assert_eq!(plan.bytes, 4 * 1024 * 1024);
+        assert_eq!(plan.hint_start, 4096);
+        assert_eq!(plan.hint_end, 64 * 131_072);
+    }
+
+    #[test]
+    fn optional_plan_skips_partial_block_beyond_hint_end() {
+        let blocks = blocks(8);
+        let plan = plan_optional_prefetch(&blocks, &[0], 4096, 299_000 - 4096, 8 * 131_072, &[], 4 * 1024 * 1024)
+            .expect("应能预取");
+        // block 1 = [131072, 262144) 完整落在 hint_end=299000 内；
+        // block 2 = [262144, 393216) 越界，整块跳过。
+        assert_eq!(plan.positions, vec![1]);
+        assert_eq!(plan.bytes, 131_072);
+        assert_eq!(plan.hint_end, 299_000);
+    }
+
+    #[test]
+    fn optional_plan_skips_already_hydrated_blocks() {
+        let blocks = blocks(8);
+        let plan = plan_optional_prefetch(
+            &blocks,
+            &[0],
+            4096,
+            -1,
+            8 * 131_072,
+            &[(262_144, 393_216)],
+            8 * 1024 * 1024,
+        )
+        .expect("应能预取");
+        assert_eq!(plan.positions, vec![1, 3, 4, 5, 6, 7]);
+        assert_eq!(plan.bytes, 6 * 131_072);
+    }
+
+    #[test]
+    fn optional_plan_ignores_empty_or_already_required_range() {
+        let blocks = blocks(8);
+        assert!(
+            plan_optional_prefetch(&blocks, &[0], 4096, 0, 8 * 131_072, &[], 4 * 1024 * 1024)
+                .is_none(),
+            "OptionalLength=0 表示没有提示"
+        );
+        assert!(
+            plan_optional_prefetch(&blocks, &[0], 4096, 1000, 8 * 131_072, &[], 4 * 1024 * 1024)
+                .is_none(),
+            "提示范围落在 required 的整块内，没有可预取块"
+        );
+        assert!(
+            plan_optional_prefetch(&blocks, &[0], 4096, -1, 8 * 131_072, &[], 100_000)
+                .is_none(),
+            "单块都放不进预算就不预取"
+        );
+    }
+
+    #[test]
+    fn optional_prefetch_only_for_small_required_ranges() {
+        assert!(optional_prefetch_allowed(4096));
+        assert!(optional_prefetch_allowed(128 * 1024));
+        assert!(optional_prefetch_allowed(512 * 1024));
+        assert!(!optional_prefetch_allowed(512 * 1024 + 1));
+        assert!(
+            !optional_prefetch_allowed(4 * 1024 * 1024),
+            "大范围顺序读不预取，避免与已排队的 required 回调重叠"
+        );
     }
 }

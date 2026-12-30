@@ -48,6 +48,10 @@ cargo run -p stc-winfs --bin stc-mount -- --addr 127.0.0.1:22000 --dir <身份�
 `--cache-mb N` 设缓存上限：超了就从最久没水合的开始脱水（先过驱逐证明）。`stc-pin <路径> pin|unpin|status`
 用来设/查「始终保留」——固定住的文件不会被驱逐。同步根的注册跨重启保留，退出只断开连接。
 
+小范围读取会利用 Windows 给的 `OptionalFileOffset/OptionalLength` 提示，在同一个水合回调里把后续
+最多 2 MiB 的整块提前取回来（跳过已水合的块）；范围较大或连续顺序读时不预取，避免和已经排队的
+required 回调重叠。预取失败或取消不会影响已经完成的那次读取。
+
 `stc-mount` 用 WinRT 的 `StorageProviderSyncRootManager.Register` 注册同步根
 （ID 形如 `SyncTClientNext!<SID>!<folder>`）。成功后 Explorer 里会有导航栏节点、云状态图标，以及
 「始终保留在此设备上」「释放空间」两个标准右键；WinRT 注册失败才退回 `CfRegisterSyncRoot`

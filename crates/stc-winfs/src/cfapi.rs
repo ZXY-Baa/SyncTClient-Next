@@ -204,6 +204,8 @@ unsafe extern "system" fn fetch_data_callback(
             file_size: info.FileSize,
             transfer_key: info.TransferKey,
             connection_key: info.ConnectionKey.0,
+            optional_offset: fetch.OptionalFileOffset,
+            optional_length: fetch.OptionalLength,
         };
 
         let aligned = aligned_fetch_range(job.offset, job.length, job.file_size);
@@ -1082,6 +1084,8 @@ mod tests {
             file_size,
             transfer_key,
             connection_key: 7,
+            optional_offset: 0,
+            optional_length: 0,
         }
     }
 

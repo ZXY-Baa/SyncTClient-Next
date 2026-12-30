@@ -113,7 +113,6 @@
       读 4 KiB 只发 `[0..4096)` 的 `FETCH_DATA`，交付 128 KiB 块后为部分水合（131072/33554432 B），属性保持 Offline/Recall；
       重启恢复 131072 B，再读中段只取对应块；32 MiB 冷读 401 ms（约 80 MiB/s，`read.ps1` 的 open/read/close 计时）后属性清除、SHA-256 一致；
       0.2 MB 上限下部分水合的 `part.bin` 与完整 `big.bin` 均成功驱逐，再读可重新水合并校验一致；PINNED 的 8 MiB 文件主动整文件水合、跳过驱逐、哈希一致。
-    - 限制：Windows 的 `OptionalFileOffset/OptionalLength` 预取提示尚未利用（后台补齐靠平台后续小回调逐页推进）；详见 `docs/PERF.md`
   - 占位符改名/移动 + 上传完成纳管（2026-12-30）：
     - 修掉“扫描读占位符 → 自锁”：`scan_with_skip_and_probe` 对未完整水合的占位符不读内容；扫描前
       `reconcile_placeholder_renames` 用 `FileIdentity` 找旧名，迁移本地索引 / 水合账本 / 辅助状态并生成
@@ -138,6 +137,33 @@
   - 整目录改名也实测通过（2026-12-30）：`dir/`（含部分水合 `a.bin`、完整水合 `b.bin`、未水合 `sub/c.bin`）→
       `dir-renamed/`，三个文件都生成 `[改名]`、Syncthing 远端逐个识别 rename、目录结构正确；改名后读 `a.bin` /
       `sub/c.bin` 成功，重启恢复账本后继续按需读取，`b.bin` / `keep.bin` 全文件哈希一致。
+  - Optional 预取提示（2026-12-30）：
+    - `FetchJob` 增加 `optional_offset/optional_length`，由 CFAPI `FETCH_DATA` 回调填入
+      `OptionalFileOffset/OptionalLength`（负数 `CF_EOF` 表示到文件末尾）。实测 Windows 在 Progressive 下给的
+      Optional 是从 required 末尾到 EOF 的连续缺口；小文件或已全覆盖时 `OptionalLength=0`。
+    - 每个 `FETCH_DATA` 先把 required 区间按原流水线取完并交付（平台待处理 IO 此时即可完成）；只有 required
+      成功之后，才在同一回调里对 Optional 提示范围做预取（仍用同一 `transfer_key/connection_key`）。预取块：
+      required 最后一块之后、完整落在提示范围内、账本里未完整水合；按整块选，上限 **2 MiB**。预取失败/取消只
+      放弃预取，不调用 `host.fail`，不影响 required 读取；最终账本仍按 ON_DISK 刷新。
+    - 触发条件：required ≤ 512 KiB，且同一文件上一个 `FETCH_DATA` 不是大范围（>512 KiB）。实测 32 MiB 顺序读的
+      required 约为 4 MiB 一段，中间会夹一个 4 KiB 小回调；用这个粗粒度状态抑制该小回调的预取，否则会和下一条
+      已排队的大 required 重叠、重复下载。大范围顺序读不预取时回调数仍为 9 次。
+    - 测试：新增 Optional 规划单测 5 个（整块上限、提示末尾截断、跳过已水合块、空/已覆盖/预算不足、required
+      阈值门控），以及 3 个 loopback 用例（小读触发预取、顺序大读抑制小回调预取、预取块全部报错时 required 仍
+      成功且 `host.failed=0`）。总计 **73 个测试**（protocol 21、transport 2、identity 3、folder 单元 13、
+      loopback 26、winfs 8）。
+    - 真机验证（Win11 26300、release、Syncthing v2.2.0 loopback、隔离 `stc-opt`）：
+      - 32 MiB 全量顺序读（`read.ps1`：open/read/close）：9 次 `FETCH_DATA`、0 次预取；551–566 ms
+        （未启用预取的单次基线 612 ms，差异在单次观测噪声范围），SHA-256 一致。
+      - 读 4 KiB 后保持句柄触发后台补齐：此前同规模日志有 256 次水合；现在 2 MiB 上限下 17 次回调、约 664 ms
+        补齐完整 32 MiB（4 MiB 上限为 9 次、672 ms；两版都哈希一致）。上限定为 2 MiB，减少立即关闭句柄时
+        浪费的预取量。
+      - 读 4 KiB 后立即关闭：2 MiB 上限下计划预取 16 块/2,097,152 B；平台丢弃了未持久化的预取数据，ON_DISK
+        账本只记 131072 B，后续回调取消。账本没有虚高。
+    - 限制：还没有本地块复用；小范围预取后，之前已经排队的后续小回调如果仍到来，其 required 块会被重新下载
+      （每个回调约一个 128 KiB 块）；立即关闭句柄时 Optional 交付的字节可能被平台丢弃（因此日志里的“预取 N B”
+      是交付量，实际保留以 ON_DISK 账本和“文件仍部分水合”为准）；上限 2 MiB 与 required 512 KiB 阈值目前是
+      常量，没有配置项；提示末尾放不下的块不拆块预取。详见 `docs/PERF.md`。
 - [x] 6. 托盘（`--tray`）+ 暂停/恢复 + 进度（2026-12-30）
   - `stc-winfs::tray`：直接用 Win32 FFI（不引新 crate）——隐藏窗口 + `Shell_NotifyIconW`；右键菜单
     （状态、暂停/恢复、打开同步文件夹、退出）、双击打开目录、500ms 定时刷新 tooltip；`--tray` 可选，
@@ -165,7 +191,8 @@
     不建占位符，恢复后补建；另加退出用例（慢块等待中置 quit，2 秒内中止、报告宿主失败并清空进度槽）；
     慢块心跳用例同时检查共享进度槽在等待时可见、结束后为 `None`。托盘单测覆盖空闲/暂停/进度文字、
     进度边界与截断、UTF-16 tooltip 缓冲区不切断代理对且始终 NUL 结尾、`TaskbarCreated` 消息注册稳定性。
-    总计 **65 个测试**（protocol 21、transport 2、identity 3、folder 单元 8、loopback 23、winfs 8）。
+    加上 Optional 预取的 5 个规划单测和 3 个 loopback 用例，总计 **73 个测试**（protocol 21、transport 2、
+    identity 3、folder 单元 13、loopback 26、winfs 8）。
   - 真机验证（Win11 26300 / release / Syncthing v2.2.0 loopback / 隔离 `stc-tray`）：`--tray` 启动，
     标题初始 `空闲`；托盘暂停后读部分水合的 `paused-read.bin` 4 KiB 成功、哈希一致；暂停时新建 1 MiB
     `paused-local.bin` 8 秒未上传，对端新建并扫描 `remote-paused.txt` 8 秒未在挂载根建占位符；恢复后

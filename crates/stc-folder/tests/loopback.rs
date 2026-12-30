@@ -374,6 +374,8 @@ fn fetch_range_job(name: &str, offset: i64, length: i64, file_size: i64) -> Fetc
         file_size,
         transfer_key: 1,
         connection_key: 7,
+        optional_offset: 0,
+        optional_length: 0,
     }
 }
 
@@ -415,6 +417,8 @@ fn loopback_placeholder_mode_hydrates_on_demand() {
                 file_size: 17,
                 transfer_key: 1,
                 connection_key: 7,
+                optional_offset: 0,
+                optional_length: 0,
             },
             FetchJob {
                 name: "big.bin".to_owned(),
@@ -423,6 +427,8 @@ fn loopback_placeholder_mode_hydrates_on_demand() {
                 file_size: 300_000,
                 transfer_key: 2,
                 connection_key: 7,
+                optional_offset: 0,
+                optional_length: 0,
             },
         ]);
         let mut host = FakeHost {
@@ -531,6 +537,8 @@ fn run_cache_round(tag: &str, pinned: Vec<String>) -> CacheRound {
             file_size: 8,
             transfer_key: 1,
             connection_key: 7,
+            optional_offset: 0,
+            optional_length: 0,
         }]);
         let mut host = make_cache_host(b_root.clone(), jobs, pinned);
 
@@ -1989,6 +1997,223 @@ fn loopback_mount_quit_aborts_slow_fetch() {
             .is_none(),
         "退出时进度槽必须清空"
     );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_optional_hint_prefetches_after_required() {
+    let base = temp_base("optional-prefetch");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    // 600_000 B ≈ 5 个 128 KiB 块；只读前 4 KiB，但 Windows 提示后面直到 EOF 都可预取。
+    let data: Vec<u8> = (0..600_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(a.root.join("opt.bin"), &data).unwrap();
+
+    let mut job = fetch_range_job("opt.bin", 0, 4096, data.len() as i64);
+    job.optional_offset = 4096;
+    job.optional_length = -1;
+    let host = make_cache_host(b.root.clone(), VecDeque::from([job]), Vec::new());
+    let (sync, host, report) = placeholder_round_with(&a, &b, host, |_| {});
+
+    assert_eq!(report.hydrations, 1, "预取仍属于同一次水合回调");
+    assert_eq!(host.failed, 0);
+    assert_eq!(fs::read(b.root.join("opt.bin")).unwrap(), data);
+    assert!(
+        sync.is_fully_hydrated("opt.bin"),
+        "Optional 提示的剩余范围应被预取"
+    );
+    assert_eq!(sync.hydrated_bytes(), data.len() as i64);
+    assert_eq!(
+        host.transferred.first().map(|(_, offset, _)| *offset),
+        Some(0),
+        "required 区间必须先交付"
+    );
+    let total: i64 = host
+        .transferred
+        .iter()
+        .map(|(_, _, bytes)| bytes.len() as i64)
+        .sum();
+    assert_eq!(total, data.len() as i64, "整文件只应下载一次");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_large_required_suppresses_small_boundary_prefetch() {
+    let base = temp_base("optional-sequential-suppress");
+    let a = make_side(&base, "a");
+    let b = make_side(&base, "b");
+
+    let data: Vec<u8> = (0..2_097_152u32).map(|i| (i % 251) as u8).collect();
+    fs::write(a.root.join("seq.bin"), &data).unwrap();
+
+    // 模拟 Windows 的大范围顺序读：先 1 MiB required，紧接着夹一个 4 KiB 的小回调。
+    // 第一个回调 required 超过预取阈值；第二个虽然很小，但上一条是大范围，不应启动预取。
+    let mut first = fetch_range_job("seq.bin", 0, 1024 * 1024, data.len() as i64);
+    first.optional_offset = 1024 * 1024;
+    first.optional_length = -1;
+    let mut second = fetch_range_job("seq.bin", 1024 * 1024, 4096, data.len() as i64);
+    second.optional_offset = 1024 * 1024 + 4096;
+    second.optional_length = -1;
+    let host = make_cache_host(
+        b.root.clone(),
+        VecDeque::from([first, second]),
+        Vec::new(),
+    );
+    let (sync, host, report) = placeholder_round_with(&a, &b, host, |_| {});
+
+    assert_eq!(report.hydrations, 2);
+    assert_eq!(host.failed, 0);
+    assert!(
+        !sync.is_fully_hydrated("seq.bin"),
+        "大范围 required 之后的小回调不应启动预取"
+    );
+    let total: i64 = host
+        .transferred
+        .iter()
+        .map(|(_, _, bytes)| bytes.len() as i64)
+        .sum();
+    assert_eq!(
+        total,
+        1024 * 1024 + 131_072,
+        "只应下载两个 required 区间覆盖的块：1 MiB 块 + 第二个请求的 128 KiB 块"
+    );
+    assert_eq!(sync.hydrated_bytes(), 1024 * 1024 + 131_072);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn loopback_optional_prefetch_failure_does_not_fail_required_read() {
+    use prost::Message;
+    use sha2::{Digest, Sha256};
+    use stc_protocol::messages::{
+        BlockInfo, ClusterConfig, ErrorCode, FileInfoType, Folder, FolderType, Index, MessageType,
+        Request, Response,
+    };
+
+    let base = temp_base("optional-prefetch-failure");
+    let b = make_side(&base, "b");
+    let fake = DeviceIdentity::generate().unwrap();
+    let fake_id = fake.device_id();
+    let b_device = b.identity.device_id();
+
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let block_size = 131_072usize;
+    let blocks: Vec<BlockInfo> = data
+        .chunks(block_size)
+        .enumerate()
+        .map(|(index, chunk)| BlockInfo {
+            hash: Sha256::digest(chunk).to_vec(),
+            offset: index as i64 * block_size as i64,
+            size: i32::try_from(chunk.len()).unwrap(),
+        })
+        .collect();
+    let file = FileInfo {
+        name: "opt-fail.bin".to_owned(),
+        size: data.len() as i64,
+        modified_s: 1_700_000_000,
+        modified_by: 1,
+        sequence: 1,
+        blocks,
+        r#type: FileInfoType::File as i32,
+        block_size: block_size as i32,
+        no_permissions: true,
+        ..Default::default()
+    };
+    let index = Index {
+        folder: FOLDER.to_owned(),
+        files: vec![file],
+        last_sequence: 1,
+    };
+    let cluster = ClusterConfig {
+        folders: vec![Folder {
+            id: FOLDER.to_owned(),
+            label: "optional failure".to_owned(),
+            r#type: FolderType::SendReceive as i32,
+            ..Default::default()
+        }],
+        secondary: false,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let peer_data = data.clone();
+    let peer = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut conn = accept(tcp, &fake, Some(b_device)).unwrap();
+        let _ = conn.read_cluster_config().unwrap();
+        conn.send_cluster_config(&cluster).unwrap();
+        conn.write_frame(MessageType::Index, &index.encode_to_vec())
+            .unwrap();
+        loop {
+            match conn.read_frame() {
+                Ok(frame) if frame.message_type == MessageType::Request => {
+                    let request = Request::decode(frame.payload.as_slice()).unwrap();
+                    // required 块正常回；Optional 预取块全部报错。
+                    let response = if request.offset == 0 {
+                        Response {
+                            id: request.id,
+                            data: peer_data[..block_size].to_vec(),
+                            code: ErrorCode::NoError as i32,
+                        }
+                    } else {
+                        Response {
+                            id: request.id,
+                            data: Vec::new(),
+                            code: ErrorCode::NoSuchFile as i32,
+                        }
+                    };
+                    conn.write_frame(MessageType::Response, &response.encode_to_vec())
+                        .unwrap();
+                }
+                Ok(frame) if frame.message_type == MessageType::Close => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    let b_identity = b.identity.clone();
+    let b_dir = b.dir.clone();
+    let b_root = b.root.clone();
+    let data_len = data.len() as i64;
+    let b_thread = thread::spawn(move || {
+        let conn = connect(&addr, &b_identity, Some(fake_id)).unwrap();
+        let store = IndexStore::open(&b_dir.join("index.db")).unwrap();
+        let mut sync = FolderSync::new(conn, store, FOLDER, FOLDER, &b_root, b_identity.device_id());
+        sync.enable_placeholder_mode();
+        let mut job = fetch_range_job("opt-fail.bin", 0, 4096, data_len);
+        job.optional_offset = 4096;
+        job.optional_length = -1;
+        let mut host = make_cache_host(b_root.clone(), VecDeque::from([job]), Vec::new());
+        let report = sync
+            .run_mount(
+                &mut host,
+                Duration::from_millis(200),
+                Some(Duration::from_secs(2)),
+            )
+            .unwrap();
+        (sync, host, report)
+    });
+
+    let (sync, host, report) = b_thread.join().unwrap();
+    peer.join().unwrap();
+
+    assert_eq!(report.hydrations, 1);
+    assert_eq!(host.failed, 0, "预取失败不能把 required 读取判成失败");
+    let total: i64 = host
+        .transferred
+        .iter()
+        .map(|(_, _, bytes)| bytes.len() as i64)
+        .sum();
+    assert_eq!(total, block_size as i64, "只应交付 required 覆盖的块");
+    assert!(!sync.is_fully_hydrated("opt-fail.bin"));
+    assert_eq!(sync.hydrated_bytes(), block_size as i64);
+    let local = fs::read(b.root.join("opt-fail.bin")).unwrap();
+    assert_eq!(&local[..block_size], &data[..block_size]);
 
     let _ = fs::remove_dir_all(&base);
 }
