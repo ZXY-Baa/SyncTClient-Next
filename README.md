@@ -111,14 +111,24 @@ cargo run -p stc-winfs --bin stc-mount -- --config D:\SyncTClientNext\config.con
 ```powershell
 # 安装（需要 --config；配置文件里的 tray 要为 true，或同时给 --tray）
 stc-mount --config D:\SyncTClientNext\config.conf --install-autostart
+# 可选：指定固定日志文件（同时写进自启命令）
+stc-mount --config D:\SyncTClientNext\config.conf --install-autostart `
+  --log-file D:\SyncTClientNext\logs\sync.log
 # 卸载（不需要配置文件）
 stc-mount --uninstall-autostart
 ```
 
 - 写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `SyncTClientNext`，命令形如
-  `"<stc-mount.exe>" --config "<配置文件>" --tray --background`；不需要管理员权限，卸载只删除这一项。
-- `--background` 在启动后隐藏控制台窗口；当前日志仍只写 stdout（没有日志文件），所以后台运行时排查问题
-  需要手动用普通方式或 `--tray` 启动复现。移动了 exe 或配置文件后需要重新 `--install-autostart`。
+  `"<stc-mount.exe>" --config "<配置文件>" --tray --background [--log-file "<日志>"]`；不需要管理员权限，
+  卸载只删除这一项。安装成功后会打印后台日志路径。
+- `--background` 启动时隐藏控制台，并把 stdout/stderr 追加到日志文件：配置模式默认
+  `<配置文件绝对路径>.log`（如 `config.conf.log`），旧单文件夹 CLI 默认 `<状态目录>\stc-mount.log`；
+  `--log-file <文件>` 可覆盖（需要和 `--background` 一起用；`--install-autostart --log-file ...` 会把它
+  写进自启命令）。默认日志路径打不开时会回退到 `%TEMP%\SyncTClientNext.log`；每次启动先写一行带版本、
+  pid 和日志路径的启动标记。日志只追加、不自动轮转；前台运行（不加 `--background`）仍只输出到控制台。
+- 多文件夹里某个 worker 初始化失败或线程 panic 时，会置全局退出标志：其它 worker 断开同步根、托盘关闭、
+  进程以退出码 1 结束，失败原因写入日志。**不会自动注销同步根**——`CfUnregisterSyncRoot` 会删除占位符；
+  已注册的根保留到下次启动刷新。移动了 exe 或配置文件后需要重新 `--install-autostart`。
 
 `stc-mount` 用 WinRT 的 `StorageProviderSyncRootManager.Register` 注册同步根
 （ID 形如 `SyncTClientNext!<SID>!<folder>`）。成功后 Explorer 里会有导航栏节点、云状态图标，以及
@@ -142,8 +152,9 @@ stc-mount --uninstall-autostart
   `重连中 k/N`，全部恢复后回到空闲/进度。多文件夹里每个文件夹独立重连，互不阻塞。
 - Explorer 重启后，托盘收到系统广播的 `TaskbarCreated` 会自动把图标加回来，暂停状态和水合进度保持。
 - 当前限制：多文件夹仍是每个文件夹独立 DeviceId（对端要分别配对）；没有完整设置界面、配置热重载或
-  暂停单个文件夹；开机自启只支持当前用户 `HKCU` Run，后台模式没有落盘日志；一个进程一个托盘、单实例
-  按配置文件、文件夹 ID、同步根和状态目录的规范化哈希隔离；路径比较不解析符号链接/junction。
+  暂停单个文件夹；开机自启只支持当前用户 `HKCU` Run（真正的登录触发和隐藏控制台未做端到端验证），
+  后台日志追加写入且不自动轮转；一个进程一个托盘、单实例按配置文件、文件夹 ID、同步根和状态目录的
+  规范化哈希隔离；路径比较不解析符号链接/junction。
 
 ## 许可证
 

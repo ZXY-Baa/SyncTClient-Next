@@ -27,6 +27,8 @@ SyncTClient Next 是 **Syncthing 的跨平台扩展客户端**，不是 Syncthin
 > 配置在启动前校验 folder ID 与同步根/状态目录（ID 不区分大小写唯一；根与状态目录不重复、不嵌套、
 > 不互相包含）。单实例用命名互斥量（每配置文件 + 每文件夹 ID + 每同步根目录 + 每状态目录，按规范化
 > 路径/ID 哈希）；开机自启用当前用户 `HKCU\...\Run`（`stc-mount --config ... --install-autostart`）。
+> 后台模式把 stdout/stderr 追加到日志文件；worker panic 或初始化失败会置全局 quit，其它 worker 断开
+> 同步根并关闭托盘，不自动注销同步根（避免删除占位符）。
 > 上面说的独立界面进程 + 本地 IPC 是后续完整界面时的方向。
 
 ## 分层

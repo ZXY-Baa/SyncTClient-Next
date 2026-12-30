@@ -14,6 +14,8 @@ pub mod host;
 #[cfg(windows)]
 pub mod instance;
 #[cfg(windows)]
+pub mod logging;
+#[cfg(windows)]
 pub mod tray;
 #[cfg(windows)]
 pub mod watcher;
