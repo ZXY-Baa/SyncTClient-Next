@@ -21,6 +21,8 @@ SyncTClient Next 是 **Syncthing 的跨平台扩展客户端**，不是 Syncthin
 
 > 当前实现（2026-12-30）：`--tray` 的托盘内嵌在 `stc-mount` 进程里
 > （`crates/stc-winfs/src/tray.rs`），通过共享的暂停/退出原子标志和进度槽与引擎通信；
+> 断线或首次连不上时 `stc-mount` 保持托盘与同步根并按退避自动重连，每次重连重建
+> `FolderSync`，靠索引库、ON_DISK 账本和扫描恢复状态；
 > 上面说的独立界面进程 + 本地 IPC 是后续完整界面时的方向。
 
 ## 分层

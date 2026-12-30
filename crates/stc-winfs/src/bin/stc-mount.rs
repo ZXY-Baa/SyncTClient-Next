@@ -5,8 +5,8 @@
 //!   stc-mount --addr <地址> --dir <身份/状态目录> --folder <文件夹ID> --path <本地目录>
 //!            [--label <标签>] [--expect <DeviceId>] [--seconds <N>] [--cache-mb <N>] [--tray]
 //!
-//! `--seconds` 不给或给 0 就一直跑（Ctrl+C 结束）。
-//! `--tray` 加系统托盘图标：右键可暂停/恢复同步、打开同步文件夹、退出；tooltip 显示水合进度。
+//! `--seconds` 不给或给 0 就一直跑（Ctrl+C 结束）；断线或连不上对端时保持运行并按退避自动重连。
+//! `--tray` 加系统托盘图标：右键可暂停/恢复同步、打开同步文件夹、退出；tooltip 显示水合进度/重连状态。
 
 use std::process::ExitCode;
 
@@ -24,13 +24,15 @@ fn main() -> ExitCode {
 #[cfg(windows)]
 fn windows_main() -> ExitCode {
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
-    use stc_folder::engine::FolderSync;
+    use stc_folder::engine::{FolderSync, SyncReport};
     use stc_folder::store::IndexStore;
     use stc_identity::DeviceIdentity;
     use stc_protocol::DeviceId;
-    use stc_transport::connect;
+    use stc_transport::{Connection, connect_with_timeout};
     use stc_winfs::cfapi;
     use stc_winfs::CfHost;
 
@@ -127,13 +129,11 @@ fn windows_main() -> ExitCode {
         }
     };
 
-    let store = match IndexStore::open(&dir.join(format!("index-{folder}.db"))) {
-        Ok(store) => store,
-        Err(e) => {
-            eprintln!("索引库失败：{e}");
-            return ExitCode::from(1);
-        }
-    };
+    let index_path = dir.join(format!("index-{folder}.db"));
+    if let Err(e) = IndexStore::open(&index_path) {
+        eprintln!("索引库失败：{e}");
+        return ExitCode::from(1);
+    }
 
     if let Err(e) = std::fs::create_dir_all(&path) {
         eprintln!("建目录失败：{e}");
@@ -146,16 +146,6 @@ fn windows_main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-
-    let conn = match connect(&addr, &identity, expected) {
-        Ok(conn) => conn,
-        Err(e) => {
-            eprintln!("连接失败：{e}");
-            return ExitCode::from(1);
-        }
-    };
-    println!("本机 DeviceId: {}", identity.device_id());
-    println!("对端 DeviceId: {}", conn.device_id());
 
     // 先让 Shell 认识这个同步根（WinRT）：导航栏节点、云状态图标、标准右键
     // （下载 / 释放空间 / 始终保留）。失败就退回 CfRegisterSyncRoot ——
@@ -195,20 +185,13 @@ fn windows_main() -> ExitCode {
     println!("同步根已挂上：{}", root.display());
 
     let mut host = CfHost::new(root.clone(), mount.key, mount.state.clone(), mount.events);
-    let mut sync = FolderSync::new(conn, store, &folder, &label, &root, identity.device_id());
-    sync.enable_placeholder_mode();
     if cache_mb > 0.0 {
-        sync.set_cache_limit((cache_mb * 1024.0 * 1024.0) as i64);
         println!("缓存上限：{cache_mb} MB");
     }
 
     let tray = if tray_enabled {
         match stc_winfs::tray::start(&root, &label) {
-            Ok(tray) => {
-                sync.set_control_flags(tray.pause_flag(), tray.quit_flag());
-                sync.set_progress_slot(tray.progress_slot());
-                Some(tray)
-            }
+            Ok(tray) => Some(tray),
             Err(e) => {
                 eprintln!("托盘启动失败：{e}");
                 cfapi::disconnect_sync_root(mount.key);
@@ -218,14 +201,132 @@ fn windows_main() -> ExitCode {
     } else {
         None
     };
+    let pause_flag = tray.as_ref().map(|tray| tray.pause_flag());
+    let quit_flag = tray.as_ref().map(|tray| tray.quit_flag());
+    let progress_slot = tray.as_ref().map(|tray| tray.progress_slot());
+    let reconnect_flag = tray.as_ref().map(|tray| tray.reconnect_flag());
 
-    let duration = if seconds == 0 {
+    const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+    const MAX_BACKOFF: Duration = Duration::from_secs(15);
+    const STABLE_SESSION: Duration = Duration::from_secs(30);
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    // `--seconds` 现在是整个运行阶段的时限：连接、退避和所有重连都算在内。
+    let deadline = if seconds == 0 {
         None
     } else {
-        Some(Duration::from_secs(seconds))
+        Some(Instant::now() + Duration::from_secs(seconds))
     };
+    let mut totals = SyncReport::default();
+    let mut last_hydrated_bytes: i64 = 0;
+    let mut connected_once = false;
+    let mut backoff = INITIAL_BACKOFF;
+    let mut reconnect_attempt: u32 = 0;
 
-    let result = sync.run_mount(&mut host, Duration::from_millis(200), duration);
+    loop {
+        if should_stop(quit_flag.as_deref(), deadline) {
+            break;
+        }
+
+        // 索引库校验和 TCP/TLS/Hello 握手都算一次连接尝试。失败不退出，按退避重试。
+        let tag = if connected_once { "[重连]" } else { "[连接]" };
+        let attempt_timeout = remaining_time(deadline)
+            .map_or(CONNECT_TIMEOUT, |remaining| remaining.min(CONNECT_TIMEOUT));
+        let session = (|| -> Result<(Connection, IndexStore), String> {
+            let store =
+                IndexStore::open(&index_path).map_err(|e| format!("打开索引库失败：{e}"))?;
+            let conn = connect_with_timeout(&addr, &identity, expected, attempt_timeout)
+                .map_err(|e| format!("连接 {addr} 失败：{e}"))?;
+            Ok((conn, store))
+        })();
+        let (conn, store) = match session {
+            Ok(session) => session,
+            Err(reason) => {
+                if let Some(flag) = &reconnect_flag {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                reconnect_attempt = reconnect_attempt.saturating_add(1);
+                let delay = backoff;
+                println!(
+                    "{tag} {reason}；{} 秒后重试（第 {reconnect_attempt} 次）",
+                    delay.as_secs()
+                );
+                if wait_before_reconnect(delay, quit_flag.as_deref(), deadline) {
+                    break;
+                }
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+        };
+        if let Some(flag) = &reconnect_flag {
+            flag.store(false, Ordering::Relaxed);
+        }
+        if connected_once {
+            println!("[重连] 已重新连接对端：{}", conn.device_id());
+        } else {
+            println!("本机 DeviceId: {}", identity.device_id());
+            println!("对端 DeviceId: {}", conn.device_id());
+            connected_once = true;
+        }
+        let connected_at = Instant::now();
+
+        let mut sync = FolderSync::new(conn, store, &folder, &label, &root, identity.device_id());
+        sync.enable_placeholder_mode();
+        if cache_mb > 0.0 {
+            sync.set_cache_limit((cache_mb * 1024.0 * 1024.0) as i64);
+        }
+        if let (Some(pause), Some(quit)) = (&pause_flag, &quit_flag) {
+            sync.set_control_flags(Arc::clone(pause), Arc::clone(quit));
+        }
+        if let Some(slot) = &progress_slot {
+            sync.set_progress_slot(Arc::clone(slot));
+        }
+
+        let remaining = remaining_time(deadline);
+        if remaining == Some(Duration::ZERO) {
+            break;
+        }
+        let result = sync.run_mount(&mut host, Duration::from_millis(200), remaining);
+        match &result {
+            Ok(report) => {
+                last_hydrated_bytes = sync.hydrated_bytes();
+                totals.placeholders += report.placeholders;
+                totals.hydrations += report.hydrations;
+                totals.evicted += report.evicted;
+                totals.downloaded += report.downloaded;
+                totals.served += report.served;
+                totals.updates_sent += report.updates_sent;
+            }
+            Err(e) => eprintln!("[重连] 同步会话失败：{e}"),
+        }
+        drop(sync);
+        if let Some(slot) = &progress_slot {
+            *slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+        if should_stop(quit_flag.as_deref(), deadline) {
+            break;
+        }
+
+        if let Some(flag) = &reconnect_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if connected_at.elapsed() >= STABLE_SESSION {
+            backoff = INITIAL_BACKOFF;
+            reconnect_attempt = 0;
+        }
+        reconnect_attempt = reconnect_attempt.saturating_add(1);
+        let delay = backoff;
+        println!(
+            "[重连] 连接已断开；{} 秒后重连（第 {reconnect_attempt} 次）",
+            delay.as_secs()
+        );
+        if wait_before_reconnect(delay, quit_flag.as_deref(), deadline) {
+            break;
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
 
     if let Some(tray) = tray {
         tray.close();
@@ -237,23 +338,49 @@ fn windows_main() -> ExitCode {
     cfapi::disconnect_sync_root(mount.key);
     println!("同步根已断开（注册保留）");
 
-    match result {
-        Ok(report) => {
-            println!(
-                "结束：占位符 {} 个，水合 {} 次，驱逐 {} 个（缓存剩 {} B），下载 {} 个文件，应答 {} 次块请求，发出 {} 次 IndexUpdate",
-                report.placeholders,
-                report.hydrations,
-                report.evicted,
-                sync.hydrated_bytes(),
-                report.downloaded,
-                report.served,
-                report.updates_sent
-            );
-            ExitCode::SUCCESS
+    println!(
+        "本次运行结束：占位符 {} 个，水合 {} 次，驱逐 {} 个（缓存剩 {} B），下载 {} 个文件，应答 {} 次块请求，发出 {} 次 IndexUpdate",
+        totals.placeholders,
+        totals.hydrations,
+        totals.evicted,
+        last_hydrated_bytes,
+        totals.downloaded,
+        totals.served,
+        totals.updates_sent
+    );
+    ExitCode::SUCCESS
+}
+
+#[cfg(windows)]
+fn should_stop(
+    quit: Option<&std::sync::atomic::AtomicBool>,
+    deadline: Option<std::time::Instant>,
+) -> bool {
+    quit.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+}
+
+#[cfg(windows)]
+fn remaining_time(deadline: Option<std::time::Instant>) -> Option<std::time::Duration> {
+    deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+}
+
+/// 等退避时间；期间每 100ms 检查一次退出/到达时限。返回 true 表示应该直接退出。
+#[cfg(windows)]
+fn wait_before_reconnect(
+    delay: std::time::Duration,
+    quit: Option<&std::sync::atomic::AtomicBool>,
+    deadline: Option<std::time::Instant>,
+) -> bool {
+    let end = std::time::Instant::now() + delay;
+    loop {
+        if should_stop(quit, deadline) {
+            return true;
         }
-        Err(e) => {
-            eprintln!("同步失败：{e}");
-            ExitCode::from(1)
+        let now = std::time::Instant::now();
+        if now >= end {
+            return false;
         }
+        std::thread::sleep((end - now).min(std::time::Duration::from_millis(100)));
     }
 }

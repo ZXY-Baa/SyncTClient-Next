@@ -58,6 +58,8 @@ static ACTIVE: Mutex<Option<Arc<TrayShared>>> = Mutex::new(None);
 struct TrayShared {
     pause: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
+    /// 连接断开、正在重连（由 `stc-mount` 设置）；暂停状态优先显示。
+    reconnecting: Arc<AtomicBool>,
     progress: Arc<Mutex<Option<HydrationProgress>>>,
     root: PathBuf,
     label: String,
@@ -71,6 +73,7 @@ struct TrayShared {
 pub struct TrayHandle {
     pause: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
+    reconnecting: Arc<AtomicBool>,
     progress: Arc<Mutex<Option<HydrationProgress>>>,
     /// HWND 是窗口线程的指针；转成 isize 存在这里，避免给 TrayHandle 加平台约束。
     hwnd: isize,
@@ -94,6 +97,12 @@ impl TrayHandle {
     #[must_use]
     pub fn progress_slot(&self) -> Arc<Mutex<Option<HydrationProgress>>> {
         Arc::clone(&self.progress)
+    }
+
+    /// `stc-mount` 设置的重连标志：连接断开 / 等待重试时为 true，连接恢复后清掉。
+    #[must_use]
+    pub fn reconnect_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.reconnecting)
     }
 
     /// 移除托盘图标并等待托盘线程结束。可以重复调用（`Drop` 也会兜底）。
@@ -126,6 +135,7 @@ impl Drop for TrayHandle {
 pub fn start(root: &Path, label: &str) -> Result<TrayHandle, String> {
     let pause = Arc::new(AtomicBool::new(false));
     let quit = Arc::new(AtomicBool::new(false));
+    let reconnecting = Arc::new(AtomicBool::new(false));
     let progress: Arc<Mutex<Option<HydrationProgress>>> = Arc::new(Mutex::new(None));
     let taskbar_created = register_taskbar_created_message();
     if taskbar_created == 0 {
@@ -134,6 +144,7 @@ pub fn start(root: &Path, label: &str) -> Result<TrayHandle, String> {
     let shared = Arc::new(TrayShared {
         pause: Arc::clone(&pause),
         quit: Arc::clone(&quit),
+        reconnecting: Arc::clone(&reconnecting),
         progress: Arc::clone(&progress),
         root: root.to_path_buf(),
         label: label.to_owned(),
@@ -170,6 +181,7 @@ pub fn start(root: &Path, label: &str) -> Result<TrayHandle, String> {
             Ok(TrayHandle {
                 pause,
                 quit,
+                reconnecting,
                 progress,
                 hwnd,
                 join: Some(join),
@@ -404,12 +416,13 @@ fn handle_taskbar_created(hwnd: HWND, shared: &TrayShared) {
 /// 当前状态文字：暂停优先，其次水合进度，否则空闲。
 fn current_status(shared: &TrayShared) -> String {
     let paused = shared.pause.load(Ordering::Relaxed);
+    let reconnecting = shared.reconnecting.load(Ordering::Relaxed);
     let progress = shared
         .progress
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    status_text(&shared.label, paused, progress.as_ref())
+    status_text(&shared.label, paused, reconnecting, progress.as_ref())
 }
 
 /// 读引擎写入的进度并刷新 tooltip / 隐藏窗口标题。
@@ -515,11 +528,20 @@ fn open_folder(shared: &TrayShared) {
 
 /// tooltip / 菜单 / 窗口标题共用的状态文字。
 ///
-/// 暂停优先显示「已暂停同步」；否则有进度显示「水合 <文件名> <百分比>」，没有就显示空闲。
-fn status_text(label: &str, paused: bool, progress: Option<&HydrationProgress>) -> String {
+/// 暂停优先显示「已暂停同步」；其次是重连中；否则有进度显示「水合 <文件名> <百分比>」，
+/// 没有就显示空闲。
+fn status_text(
+    label: &str,
+    paused: bool,
+    reconnecting: bool,
+    progress: Option<&HydrationProgress>,
+) -> String {
     let label = clip(label, 24);
     if paused {
         return format!("SyncTClient Next [{label}] - 已暂停同步");
+    }
+    if reconnecting {
+        return format!("SyncTClient Next [{label}] - 重连中");
     }
     if let Some(progress) = progress {
         let total = progress.total.max(0);
@@ -577,7 +599,7 @@ mod tests {
 
     #[test]
     fn status_text_shows_idle_pause_and_progress() {
-        let idle = status_text("文档", false, None);
+        let idle = status_text("文档", false, false, None);
         assert!(idle.contains("文档") && idle.contains("空闲"), "{idle}");
 
         let progress = HydrationProgress {
@@ -585,14 +607,30 @@ mod tests {
             done: 1_048_576,
             total: 4_194_304,
         };
-        let hydrating = status_text("文档", false, Some(&progress));
+        let hydrating = status_text("文档", false, false, Some(&progress));
         assert!(
             hydrating.contains("big.bin") && hydrating.contains("25%"),
             "{hydrating}"
         );
         // 暂停文案优先于进度（暂停只停后台同步，读占位符仍可水合，但状态先告诉用户已暂停）。
-        let paused = status_text("文档", true, Some(&progress));
+        let paused = status_text("文档", true, false, Some(&progress));
         assert!(paused.contains("已暂停同步"), "{paused}");
+    }
+
+    #[test]
+    fn status_text_shows_reconnecting() {
+        let progress = HydrationProgress {
+            name: "big.bin".to_owned(),
+            done: 1,
+            total: 2,
+        };
+        let text = status_text("文档", false, true, Some(&progress));
+        assert!(text.contains("重连中"), "{text}");
+        let paused = status_text("文档", true, true, Some(&progress));
+        assert!(
+            paused.contains("已暂停同步"),
+            "暂停状态优先于重连中：{paused}"
+        );
     }
 
     #[test]
@@ -602,7 +640,7 @@ mod tests {
             done: 900,
             total: 100,
         };
-        let text = status_text(&"l".repeat(100), false, Some(&over));
+        let text = status_text(&"l".repeat(100), false, false, Some(&over));
         assert!(text.contains("100%"), "{text}");
         assert!(text.contains('…'), "过长的名字应该被截断：{text}");
 
@@ -611,7 +649,7 @@ mod tests {
             done: 0,
             total: 0,
         };
-        assert!(status_text("p", false, Some(&empty)).contains("0%"));
+        assert!(status_text("p", false, false, Some(&empty)).contains("0%"));
     }
 
     #[test]

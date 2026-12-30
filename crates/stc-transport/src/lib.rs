@@ -4,9 +4,9 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prost::Message;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -222,8 +222,57 @@ pub fn connect(
     expected: Option<DeviceId>,
 ) -> Result<Connection, TransportError> {
     let tcp = TcpStream::connect(addr)?;
-    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    connect_tcp(tcp, identity, expected, HANDSHAKE_TIMEOUT)
+}
+
+/// 和 `connect` 相同，但 TCP 连接和 TLS/Hello 握手都受 `timeout` 约束。
+///
+/// 给常驻重连用：对端不可达时不要让进程卡在系统的 TCP 超时里，也别让托盘退出按钮等太久。
+pub fn connect_with_timeout(
+    addr: &str,
+    identity: &DeviceIdentity,
+    expected: Option<DeviceId>,
+    timeout: Duration,
+) -> Result<Connection, TransportError> {
+    let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(TransportError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("解析不到地址：{addr}"),
+        )));
+    }
+    let started = Instant::now();
+    let mut last_err = None;
+    for address in addrs {
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
+            break;
+        }
+        let remaining = timeout.saturating_sub(elapsed);
+        match TcpStream::connect_timeout(&address, remaining) {
+            Ok(tcp) => {
+                let handshake_budget = timeout.saturating_sub(started.elapsed());
+                if handshake_budget.is_zero() {
+                    break;
+                }
+                return connect_tcp(tcp, identity, expected, handshake_budget);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(TransportError::Io(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::TimedOut, format!("连接 {addr} 超时"))
+    })))
+}
+
+fn connect_tcp(
+    tcp: TcpStream,
+    identity: &DeviceIdentity,
+    expected: Option<DeviceId>,
+    handshake_timeout: Duration,
+) -> Result<Connection, TransportError> {
+    tcp.set_read_timeout(Some(handshake_timeout))?;
+    tcp.set_write_timeout(Some(handshake_timeout))?;
     let _ = tcp.set_nodelay(true);
 
     let config = identity.tls_client_config()?;
@@ -347,7 +396,13 @@ mod tests {
             (conn.device_id(), cc)
         });
 
-        let mut client = connect(&addr, &client_id, Some(server_id.device_id())).unwrap();
+        let mut client = connect_with_timeout(
+            &addr,
+            &client_id,
+            Some(server_id.device_id()),
+            Duration::from_secs(5),
+        )
+        .unwrap();
         let cc = client.read_cluster_config().unwrap();
         client.send_cluster_config(&empty_cluster()).unwrap();
         assert_eq!(client.device_id(), server_id.device_id());
