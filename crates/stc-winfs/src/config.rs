@@ -24,15 +24,23 @@
 //! 每个文件夹使用独立身份/状态目录（默认 `<state_dir>\<id>`）：不同文件夹会作为不同本机
 //! DeviceId 出现在对端，需要分别配对。相对路径以配置文件所在目录为基准。
 //! 注释只能整行写（`#` 或 `;` 开头）；值里的 `#` 不会被当成注释。
+//!
+//! 校验规则：folder `id` 不区分大小写唯一，不能是 `.`/`..`、不能以点结尾，也不能使用
+//! Windows 保留设备名；各文件夹的同步根与状态目录按规范化路径（小写、消解 `.`/`..`）
+//! 比较，不能重复或互相包含，状态目录不能与同步根重叠。路径比较只做词法归一化，
+//! 不解析符号链接/junction。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use stc_protocol::DeviceId;
 
+use crate::paths;
+
 /// 一个已解析、路径已解析为绝对/配置目录相对的文件夹条目。
 #[derive(Debug, Clone, PartialEq)]
 pub struct FolderConfig {
-    /// Syncthing 文件夹 ID（唯一；用于索引库名和同步根 ID）。
+    /// Syncthing 文件夹 ID（不区分大小写唯一；用于索引库名和同步根 ID）。
     pub id: String,
     /// 显示名（托盘/日志用）。
     pub label: String,
@@ -165,16 +173,20 @@ pub fn parse_config(text: &str, config_dir: &Path) -> Result<AppConfig, String> 
     if folders.is_empty() {
         return Err("配置里至少要有一个 [folder \"显示名\"] 段".to_owned());
     }
-    let mut ids = std::collections::HashSet::new();
-    let mut labels = std::collections::HashSet::new();
+    let mut ids = HashSet::new();
+    let mut labels = HashSet::new();
     for folder in &folders {
-        if !ids.insert(folder.id.clone()) {
-            return Err(format!("文件夹 id 重复：{}", folder.id));
+        if !ids.insert(folder.id.to_ascii_lowercase()) {
+            return Err(format!(
+                "文件夹 id 重复（不区分大小写）：{}",
+                folder.id
+            ));
         }
         if !labels.insert(folder.label.clone()) {
             return Err(format!("文件夹显示名重复：{}", folder.label));
         }
     }
+    validate_path_layout(&folders)?;
     Ok(AppConfig { tray, folders })
 }
 
@@ -199,14 +211,7 @@ fn finish_folder(
         .id
         .filter(|v| !v.is_empty())
         .ok_or_else(|| format!("第 {line} 行：文件夹段缺少 id"))?;
-    if !id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        return Err(format!(
-            "第 {line} 行：id 只能用英文字母、数字、点、下划线和连字符（收到 {id}）"
-        ));
-    }
+    validate_folder_id(&id, line)?;
     let addr = raw
         .addr
         .filter(|v| !v.is_empty())
@@ -271,6 +276,91 @@ fn parse_cache_mb(value: &str, line: usize) -> Result<f64, String> {
         Ok(n) if n.is_finite() && n >= 0.0 => Ok(n),
         _ => Err(format!("第 {line} 行：cache_mb 必须是非负数字（{value}）")),
     }
+}
+
+fn validate_folder_id(id: &str, line: usize) -> Result<(), String> {
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!(
+            "第 {line} 行：id 只能用英文字母、数字、点、下划线和连字符（收到 {id}）"
+        ));
+    }
+    if id == "." || id == ".." {
+        return Err(format!(
+            "第 {line} 行：文件夹 id 不能是 . 或 ..（会让默认状态目录逃出 state_dir）"
+        ));
+    }
+    if id.ends_with('.') {
+        return Err(format!(
+            "第 {line} 行：文件夹 id 不能以点结尾（Windows 会忽略末尾的点）"
+        ));
+    }
+    if is_windows_reserved_device_name(id) {
+        return Err(format!(
+            "第 {line} 行：文件夹 id 不能使用 Windows 保留设备名（{id}）"
+        ));
+    }
+    Ok(())
+}
+
+/// Windows 保留设备名在任意扩展名前都不能作为目录名（例如 `CON`、`NUL.txt`、`COM1`）。
+fn is_windows_reserved_device_name(id: &str) -> bool {
+    let stem = id.split('.').next().unwrap_or(id).to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && matches!(stem.as_bytes()[3], b'1'..=b'9')
+}
+
+fn validate_path_layout(folders: &[FolderConfig]) -> Result<(), String> {
+    for (index, folder) in folders.iter().enumerate() {
+        if paths::overlap(&folder.path, &folder.state_dir) {
+            return Err(format!(
+                "文件夹「{}」的同步根与状态目录不能相同或互相包含：{} / {}",
+                folder.label,
+                folder.path.display(),
+                folder.state_dir.display()
+            ));
+        }
+        for other in &folders[index + 1..] {
+            if paths::overlap(&folder.path, &other.path) {
+                return Err(format!(
+                    "同步根路径重复或嵌套：文件夹「{}」({}) 与「{}」({})",
+                    folder.label,
+                    folder.path.display(),
+                    other.label,
+                    other.path.display()
+                ));
+            }
+            if paths::overlap(&folder.state_dir, &other.state_dir) {
+                return Err(format!(
+                    "状态目录重复或嵌套（每个文件夹必须有独立身份/状态目录）：文件夹「{}」({}) 与「{}」({})",
+                    folder.label,
+                    folder.state_dir.display(),
+                    other.label,
+                    other.state_dir.display()
+                ));
+            }
+            if paths::overlap(&folder.path, &other.state_dir)
+                || paths::overlap(&folder.state_dir, &other.path)
+            {
+                return Err(format!(
+                    "同步根与状态目录不能互相包含：文件夹「{}」({} / {}) 与「{}」({} / {})",
+                    folder.label,
+                    folder.path.display(),
+                    folder.state_dir.display(),
+                    other.label,
+                    other.path.display(),
+                    other.state_dir.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -433,6 +523,130 @@ mod tests {
             assert!(err.contains(expected), "期望包含 {expected}，实际：{err}");
         }
         assert!(parse("tray = true\n").unwrap_err().contains("至少"));
+    }
+
+    #[test]
+    fn rejects_unsafe_or_case_duplicate_folder_ids() {
+        let single = |id: &str| {
+            parse(&format!(
+                "[folder \"a\"]\nid = {id}\naddr = a:1\npath = p\n"
+            ))
+        };
+        for (id, expected) in [
+            (".", "不能是 . 或 .."),
+            ("..", "不能是 . 或 .."),
+            ("docs.", "不能以点结尾"),
+            ("CON", "保留设备名"),
+            ("nul.txt", "保留设备名"),
+            ("COM1", "保留设备名"),
+        ] {
+            let err = single(id).unwrap_err();
+            assert!(err.contains(expected), "id={id} 期望包含 {expected}，实际：{err}");
+        }
+        for id in ["_docs", "a.b-c_1", ".hidden"] {
+            assert!(single(id).is_ok(), "id={id} 应该被接受");
+        }
+
+        let duplicate = parse(
+            r#"
+            [folder "大写"]
+            id = Docs
+            addr = a:1
+            path = a
+            dir = state-a
+            [folder "小写"]
+            id = docs
+            addr = a:1
+            path = b
+            dir = state-b
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            duplicate.contains("id 重复（不区分大小写）"),
+            "{duplicate}"
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_nested_or_overlapping_paths() {
+        fn folder(id: &str, label: &str, root: &Path, state: &Path) -> String {
+            format!(
+                "[folder \"{label}\"]\nid = {id}\naddr = a:1\npath = {}\ndir = {}\n",
+                root.display(),
+                state.display()
+            )
+        }
+        let base = std::env::temp_dir().join("stc-config-layout-test");
+        let case_a = folder(
+            "a",
+            "A",
+            &base.join("Sync").join("Docs"),
+            &base.join("state-a"),
+        );
+        let case_b = folder(
+            "b",
+            "B",
+            &base.join("sync").join("other").join("..").join("docs"),
+            &base.join("state-b"),
+        );
+        let err = parse(&format!("{case_a}{case_b}")).unwrap_err();
+        assert!(err.contains("同步根路径重复或嵌套"), "{err}");
+
+        let nested = format!(
+            "{}{}",
+            folder("a", "A", &base.join("root"), &base.join("state-a")),
+            folder(
+                "b",
+                "B",
+                &base.join("root").join("sub"),
+                &base.join("state-b")
+            )
+        );
+        let err = parse(&nested).unwrap_err();
+        assert!(err.contains("同步根路径重复或嵌套"), "{err}");
+
+        let duplicate_states = format!(
+            "{}{}",
+            folder("a", "A", &base.join("root-a"), &base.join("State").join("one")),
+            folder(
+                "b",
+                "B",
+                &base.join("root-b"),
+                &base.join("state").join("x").join("..").join("one")
+            )
+        );
+        let err = parse(&duplicate_states).unwrap_err();
+        assert!(err.contains("状态目录重复或嵌套"), "{err}");
+
+        let self_overlap = folder(
+            "a",
+            "A",
+            &base.join("root"),
+            &base.join("root").join("state"),
+        );
+        let err = parse(&self_overlap).unwrap_err();
+        assert!(err.contains("同步根与状态目录不能相同或互相包含"), "{err}");
+
+        let cross_overlap = format!(
+            "{}{}",
+            folder("a", "A", &base.join("shared"), &base.join("state-a")),
+            folder(
+                "b",
+                "B",
+                &base.join("root-b"),
+                &base.join("shared").join("state-b")
+            )
+        );
+        let err = parse(&cross_overlap).unwrap_err();
+        assert!(err.contains("同步根与状态目录不能互相包含"), "{err}");
+
+        let valid = format!(
+            "{}{}",
+            folder("a", "A", &base.join("root-a"), &base.join("state-a")),
+            folder("b", "B", &base.join("root-b"), &base.join("state-b"))
+        );
+        assert!(parse(&valid).is_ok());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! 单实例保护：用 Windows 命名互斥量阻止同一个配置/文件夹被重复挂载。
+//! 单实例保护：用 Windows 命名互斥量阻止同一个配置、文件夹、同步根或状态目录被重复挂载。
 //!
 //! 互斥量放在当前会话的 `Local\` 命名空间；进程退出（包括崩溃）时句柄自动关闭，
 //! 不会留下需要手工清理的锁文件。
@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
+
+use crate::paths;
 
 /// 持有命名互斥量句柄；Drop 时关闭。
 pub struct InstanceGuard {
@@ -49,17 +51,40 @@ impl Drop for InstanceGuard {
     }
 }
 
-/// 同一个配置文件的互斥量名（不区分大小写/末尾斜杠差异之外的等价路径由调用方规范化）。
+/// 同一个配置文件的互斥量名（路径按规范化后的比较键哈希）。
 #[must_use]
 pub fn config_guard_name(config_path: &Path) -> String {
-    let key = config_path.to_string_lossy().to_lowercase();
-    format!("Local\\SyncTClientNext!config!{}", short_hash(&key))
+    format!(
+        "Local\\SyncTClientNext!config!{}",
+        short_hash(&paths::comparison_key(config_path))
+    )
 }
 
 /// 同一个同步根（folder ID）的互斥量名。
 #[must_use]
 pub fn folder_guard_name(folder: &str) -> String {
-    format!("Local\\SyncTClientNext!folder!{}", short_hash(folder))
+    format!(
+        "Local\\SyncTClientNext!folder!{}",
+        short_hash(&folder.to_lowercase())
+    )
+}
+
+/// 同一个同步根目录的互斥量名（跨配置、跨 folder ID 都阻止同时挂载）。
+#[must_use]
+pub fn root_guard_name(root: &Path) -> String {
+    format!(
+        "Local\\SyncTClientNext!root!{}",
+        short_hash(&paths::comparison_key(root))
+    )
+}
+
+/// 同一个身份/状态目录的互斥量名。
+#[must_use]
+pub fn state_guard_name(state_dir: &Path) -> String {
+    format!(
+        "Local\\SyncTClientNext!state!{}",
+        short_hash(&paths::comparison_key(state_dir))
+    )
 }
 
 fn short_hash(text: &str) -> String {
@@ -88,5 +113,22 @@ mod tests {
         drop(first);
         let again = InstanceGuard::acquire(&name).expect("第一个释放后应可再次获取");
         drop(again);
+    }
+
+    #[test]
+    fn guard_names_normalize_paths_and_case() {
+        let base = std::env::temp_dir().join("stc-instance-guard-test");
+        let docs = base.join("Docs");
+        let same = base.join("other").join("..").join("docs");
+        assert_eq!(root_guard_name(&docs), root_guard_name(&same));
+        assert_eq!(state_guard_name(&docs), state_guard_name(&same));
+        assert_eq!(folder_guard_name("Docs"), folder_guard_name("docs"));
+        assert_ne!(root_guard_name(&docs), state_guard_name(&docs));
+        assert!(root_guard_name(&docs).contains("!root!"));
+        assert!(state_guard_name(&docs).contains("!state!"));
+        assert_eq!(
+            config_guard_name(&base.join("Config.conf")),
+            config_guard_name(&base.join("config.conf"))
+        );
     }
 }

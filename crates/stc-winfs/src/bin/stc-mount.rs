@@ -38,8 +38,10 @@ use stc_transport::{Connection, connect_with_timeout};
 use stc_winfs::config::load_config;
 #[cfg(windows)]
 use stc_winfs::instance::{
-    InstanceGuard, config_guard_name, folder_guard_name,
+    InstanceGuard, config_guard_name, folder_guard_name, root_guard_name, state_guard_name,
 };
+#[cfg(windows)]
+use stc_winfs::paths;
 #[cfg(windows)]
 use stc_winfs::tray::{self, TrayFolderSpec};
 #[cfg(windows)]
@@ -346,23 +348,21 @@ fn windows_main() -> ExitCode {
         )
     };
 
-    // 单实例：同一配置只能跑一个；每个文件夹（同步根）也只能被一个进程挂载。
+    // 单实例：同一配置、folder ID、同步根目录和状态目录都只能被一个进程使用。
     let mut guards: Vec<InstanceGuard> = Vec::new();
     if let Some(path) = &config_abs {
-        match InstanceGuard::acquire(&config_guard_name(path)) {
-            Ok(guard) => guards.push(guard),
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
-            }
+        if let Err(code) = acquire_guard(&mut guards, &config_guard_name(path)) {
+            return code;
         }
     }
     for source in &sources {
-        match InstanceGuard::acquire(&folder_guard_name(&source.id)) {
-            Ok(guard) => guards.push(guard),
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
+        for name in [
+            folder_guard_name(&source.id),
+            root_guard_name(&source.path),
+            state_guard_name(&source.state_dir),
+        ] {
+            if let Err(code) = acquire_guard(&mut guards, &name) {
+                return code;
             }
         }
     }
@@ -370,50 +370,65 @@ fn windows_main() -> ExitCode {
     // 预加载每个文件夹的身份，并先把目录/索引库校验一遍；失败时还没挂任何东西，直接退出。
     let multi = sources.len() > 1;
     let mut prepared: Vec<PreparedFolder> = Vec::with_capacity(sources.len());
-    let mut roots: HashSet<PathBuf> = HashSet::new();
-    let mut states: HashSet<PathBuf> = HashSet::new();
+    let mut roots: HashSet<String> = HashSet::new();
+    let mut states: HashSet<String> = HashSet::new();
     for source in sources {
         let prefix = if multi {
             format!("[{}] ", source.label)
         } else {
             String::new()
         };
-        if let Err(e) = std::fs::create_dir_all(&source.state_dir) {
+        let state_dir = match std::path::absolute(&source.state_dir) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("{prefix}状态目录路径不对：{e}");
+                return ExitCode::from(1);
+            }
+        };
+        let root = match std::path::absolute(&source.path) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("{prefix}同步根路径不对：{e}");
+                return ExitCode::from(1);
+            }
+        };
+        if paths::overlap(&root, &state_dir) {
+            eprintln!(
+                "{prefix}同步根与状态目录不能相同或互相包含：{} / {}",
+                root.display(),
+                state_dir.display()
+            );
+            return ExitCode::from(1);
+        }
+        if !roots.insert(paths::comparison_key(&root)) {
+            eprintln!("{prefix}同步根路径重复：{}", root.display());
+            return ExitCode::from(1);
+        }
+        if !states.insert(paths::comparison_key(&state_dir)) {
+            eprintln!(
+                "{prefix}状态目录重复：{}（每个文件夹必须有独立身份/状态目录）",
+                state_dir.display()
+            );
+            return ExitCode::from(1);
+        }
+        if let Err(e) = std::fs::create_dir_all(&state_dir) {
             eprintln!("{prefix}状态目录创建失败：{e}");
             return ExitCode::from(1);
         }
-        let identity = match DeviceIdentity::load_or_generate(&source.state_dir) {
+        let identity = match DeviceIdentity::load_or_generate(&state_dir) {
             Ok(identity) => identity,
             Err(e) => {
                 eprintln!("{prefix}身份失败：{e}");
                 return ExitCode::from(1);
             }
         };
-        let index_path = source.state_dir.join(format!("index-{}.db", source.id));
+        let index_path = state_dir.join(format!("index-{}.db", source.id));
         if let Err(e) = IndexStore::open(&index_path) {
             eprintln!("{prefix}索引库失败：{e}");
             return ExitCode::from(1);
         }
-        if let Err(e) = std::fs::create_dir_all(&source.path) {
+        if let Err(e) = std::fs::create_dir_all(&root) {
             eprintln!("{prefix}建目录失败：{e}");
-            return ExitCode::from(1);
-        }
-        let root = match std::path::absolute(&source.path) {
-            Ok(path) => path,
-            Err(e) => {
-                eprintln!("{prefix}路径不对：{e}");
-                return ExitCode::from(1);
-            }
-        };
-        if !roots.insert(root.clone()) {
-            eprintln!("{prefix}同步根路径重复：{}", root.display());
-            return ExitCode::from(1);
-        }
-        if !states.insert(source.state_dir.clone()) {
-            eprintln!(
-                "{prefix}状态目录重复：{}（每个文件夹必须有独立身份/状态目录）",
-                source.state_dir.display()
-            );
             return ExitCode::from(1);
         }
         prepared.push(PreparedFolder {
@@ -565,6 +580,20 @@ fn windows_main() -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(windows)]
+fn acquire_guard(guards: &mut Vec<InstanceGuard>, name: &str) -> Result<(), ExitCode> {
+    match InstanceGuard::acquire(name) {
+        Ok(guard) => {
+            guards.push(guard);
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            Err(ExitCode::from(1))
+        }
     }
 }
 

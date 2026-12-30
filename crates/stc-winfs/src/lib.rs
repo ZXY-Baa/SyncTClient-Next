@@ -3,6 +3,7 @@
 //! 这条代码只在 Windows 上编译；其它平台上的 `stc-winfs` 是个空壳。
 
 pub mod config;
+pub mod paths;
 
 #[cfg(windows)]
 pub mod autostart;

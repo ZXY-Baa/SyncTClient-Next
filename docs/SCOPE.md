@@ -152,8 +152,8 @@
       已排队的大 required 重叠、重复下载。大范围顺序读不预取时回调数仍为 9 次。
     - 测试：新增 Optional 规划单测 5 个（整块上限、提示末尾截断、跳过已水合块、空/已覆盖/预算不足、required
       阈值门控），以及 3 个 loopback 用例（小读触发预取、顺序大读抑制小回调预取、预取块全部报错时 required 仍
-    成功且 `host.failed=0`）。总计 **81 个测试**（protocol 21、transport 2、identity 3、folder 单元 13、
-    loopback 26、winfs 16；其中 winfs 含配置解析 5、单实例 1、托盘 6、CFAPI 4）。
+    成功且 `host.failed=0`）。总计 **87 个测试**（protocol 21、transport 2、identity 3、folder 单元 13、
+    loopback 26、winfs 22；其中 winfs 含配置解析 7、路径规范化 3、单实例 2、托盘 6、CFAPI 4）。
     - 真机验证（Win11 26300、release、Syncthing v2.2.0 loopback、隔离 `stc-opt`）：
       - 32 MiB 全量顺序读（`read.ps1`：open/read/close）：9 次 `FETCH_DATA`、0 次预取；551–566 ms
         （未启用预取的单次基线 612 ms，差异在单次观测噪声范围），SHA-256 一致。
@@ -193,9 +193,9 @@
     不建占位符，恢复后补建；另加退出用例（慢块等待中置 quit，2 秒内中止、报告宿主失败并清空进度槽）；
     慢块心跳用例同时检查共享进度槽在等待时可见、结束后为 `None`。托盘单测覆盖空闲/暂停/进度文字、
     进度边界与截断、UTF-16 tooltip 缓冲区不切断代理对且始终 NUL 结尾、`TaskbarCreated` 消息注册稳定性。
-    加上 Optional 预取的 5 个规划单测和 3 个 loopback 用例，以及托盘重连状态单测，总计 **81 个测试**
-    （protocol 21、transport 2、identity 3、folder 单元 13、loopback 26、winfs 16；其中 winfs 含配置解析 5、
-    单实例 1、托盘 6、CFAPI 4）。
+    加上 Optional 预取的 5 个规划单测和 3 个 loopback 用例，以及托盘重连状态单测，总计 **87 个测试**
+    （protocol 21、transport 2、identity 3、folder 单元 13、loopback 26、winfs 22；其中 winfs 含配置解析 7、
+    路径规范化 3、单实例 2、托盘 6、CFAPI 4）。
   - 真机验证（Win11 26300 / release / Syncthing v2.2.0 loopback / 隔离 `stc-tray`）：`--tray` 启动，
     标题初始 `空闲`；托盘暂停后读部分水合的 `paused-read.bin` 4 KiB 成功、哈希一致；暂停时新建 1 MiB
     `paused-local.bin` 8 秒未上传，对端新建并扫描 `remote-paused.txt` 8 秒未在挂载根建占位符；恢复后
@@ -231,8 +231,8 @@
     - 对端仍不可达时用 `--tray --seconds 3` 启动：约 3817 ms（挂载 + 3 秒时限）后自动退出并清理托盘/断开
       同步根，不再继续重试。
   - 测试：transport 的握手用例改用 `connect_with_timeout`；托盘新增 `重连中` 状态与暂停优先级单测。
-    总计 **81 个测试**（protocol 21、transport 2、identity 3、folder 单元 13、loopback 26、winfs 16；
-    其中 winfs 含配置解析 5、单实例 1、托盘 6、CFAPI 4）。
+    总计 **87 个测试**（protocol 21、transport 2、identity 3、folder 单元 13、loopback 26、winfs 22；
+    其中 winfs 含配置解析 7、路径规范化 3、单实例 2、托盘 6、CFAPI 4）。
   - 限制：重连循环在 `stc-mount` 二进制内，尚无独立自动化测试（目前靠真机手工验证）；DNS 解析没有单独
     超时；重连会重建 `FolderSync`，内存态靠 ON_DISK/扫描恢复；`stc-sync` 仍是断线即退出；
     配置化/多文件夹/自启动/单实例已由里程碑 8 完成。
@@ -240,10 +240,13 @@
   - 配置解析（`stc-winfs::config`，不引新依赖）：自定义 `key = value` + `[folder "显示名"]` 段格式。
     顶层 `tray`（默认 true）、`state_dir`（默认 `<配置文件目录>/state`）、`cache_mb`（默认 0=不限）；
     每段必填 `id`、`addr`、`path`，可选 `peer`、`dir`、`cache_mb`。`id` 限 `[A-Za-z0-9._-]+`，
-    文件夹 id 与显示名都不能重复；相对路径以配置文件所在目录为基准；每文件夹默认状态目录
-    `<state_dir>/<id>`；只支持整行注释（`#`/`;`），值里的 `#` 不当作注释；容 UTF-8 BOM。
+    不能是 `.`/`..`、不能以点结尾或使用 Windows 保留设备名（`CON`/`NUL`/`COM1` 等），id 不区分大小写唯一，
+    显示名不能重复；相对路径以配置文件所在目录为基准；每文件夹默认状态目录 `<state_dir>/<id>`；
+    只支持整行注释（`#`/`;`），值里的 `#` 不当作注释；容 UTF-8 BOM。
+    路径按 `stc-winfs::paths` 规范化（转绝对路径、消解 `.`/`..`、忽略大小写）后校验：同步根与状态目录
+    不能重复、嵌套或互相包含，同一文件夹的根与状态目录也不能重叠；只做词法归一化，不解析符号链接/junction。
     `--config` 与单文件夹参数（`--addr/--dir/--folder/--path/--label/--expect/--cache-mb`）互斥；
-    重复同步根路径、重复状态目录在挂载前拒绝。
+    非法配置在获取单实例锁/挂载前拒绝（旧单文件夹 CLI 也会拒绝根与状态目录重叠）。
   - 多文件夹调度（`stc-mount`）：一个进程、一个托盘、每文件夹一个 worker 线程；每个 worker 独立身份/状态目录、
     独立 SQLite 索引库、独立同步根与 CFAPI 宿主、独立连接和重连循环；同步根注册/连接用共享 `setup_lock`
     串行，暂停/退出标志全局共享。启动时先预加载每个身份、校验索引库并打印各文件夹 DeviceId；
@@ -256,20 +259,25 @@
     槽；单文件夹文案和命令 ID 保持兼容（1001 打开、1002 暂停、1003 退出）。多文件夹聚合状态优先级：
     暂停 > 重连中 k/N > 水合 `<显示名>/<文件名> N%` > 空闲，前缀 `[N 个文件夹]`；右键菜单逐文件夹
     「打开 <显示名>」（命令 ID 2000+index），双击打开第一个；Explorer 重启重建图标时保留各文件夹状态。
-  - 单实例（`stc-winfs::instance`，Windows 命名互斥量 `CreateMutexW`）：配置文件哈希
-    `Local\SyncTClientNext!config!<sha256 前 8 字节 hex>` + 每文件夹
-    `Local\SyncTClientNext!folder!<hash>`；在创建身份/托盘/worker 前获取，进程退出（含崩溃时句柄关闭）
-    自动释放。旧单文件夹 CLI 只取 folder guard；`--config` 先取 config guard 再取全部 folder guard。
-    不同配置且文件夹 ID 不重叠的进程可以并行；同配置或同 folder ID 的第二实例直接报
-    「已经有一个 SyncTClient Next 实例在运行」并退出。
+  - 单实例（`stc-winfs::instance`，Windows 命名互斥量 `CreateMutexW`）：为配置文件、每个 folder ID、
+    每个同步根目录和每个状态目录分别取守卫，名称形如 `Local\SyncTClientNext!config!<sha256 前 8 字节>`
+    （另有 `folder!` / `root!` / `state!`）。folder 键按小写哈希，config/root/state 键用规范化路径哈希；
+    在创建身份/托盘/worker 前获取，进程退出（含崩溃时句柄关闭）自动释放。旧单文件夹 CLI 取
+    folder + root + state 守卫；`--config` 取 config + 全部 folder/root/state 守卫。不同配置但 folder ID、
+    同步根或状态目录有重叠的实例也会被拒绝，只有都不重叠才能并行；第二实例报
+    「已经有一个 SyncTClient Next 实例在运行」并退出。仍只在当前会话命名空间，不跨 Windows 会话。
   - 开机自启/后台（`stc-winfs::autostart`）：`--install-autostart` 写当前用户
     `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的值 `SyncTClientNext`（REG_SZ）：
     `"<exe>" --config "<绝对配置路径>" --tray --background`；要求 `--config` 且有效托盘开启
     （`config.tray || --tray`）。`--uninstall-autostart` 只删该值（不存在也成功），不需要配置或单实例锁；
     只写当前用户 Run，不需要管理员权限，不动其它启动项。`--background` 用 `GetConsoleWindow` +
     `ShowWindow(SW_HIDE)` 隐藏控制台；日志仍只写 stdout，没有落盘日志。
-  - 测试：winfs 从 9 增至 16（配置解析 5、单实例 1、托盘聚合 1 及原托盘单测、CFAPI 4）；总计
-    **81 个测试**（protocol 21、transport 2、identity 3、folder 单元 13、loopback 26、winfs 16）。
+  - 测试：winfs 从 9 增至 22（配置解析 7、路径规范化 3、单实例 2、托盘 6、CFAPI 4）；总计
+    **87 个测试**（protocol 21、transport 2、identity 3、folder 单元 13、loopback 26、winfs 22）。
+  - CI：GitHub Actions 从仅 `ubuntu-latest` 改为 `ubuntu-latest` + `windows-latest` 矩阵
+    （`fail-fast: false`），两个平台都跑 `cargo clippy --workspace --all-targets -- -D warnings` 和
+    `cargo test --workspace`；Windows 专属的 winfs/CFAPI/托盘/互斥/自启单测进入自动门禁。
+    CI runner 只跑单测/静态检查，真实 CFAPI 挂载、托盘交互和登录自启仍需真机验证。
   - 真机验证（Win11 26300、release、官方 Syncthing v2.2.0 loopback、隔离的多文件夹目录，已清理）：
     - 配置生成（对端未起、`--seconds 2`）：两个独立 DeviceId，分别注册并挂上两个同步根，托盘以
       2 个文件夹启动，约 2.5 秒后按 `--seconds` 正常收尾。
@@ -288,6 +296,12 @@
     - 旧单文件夹 CLI 回归（同一状态目录/同步根、`--seconds 8`）：连接、恢复 39 B 水合账本、读取哈希一致、
       旧格式摘要正常退出。
     - 自启：安装后 `reg query` 看到 `SyncTClientNext` 值及上述命令；卸载退出 0，值被删除；测试前该值不存在。
+    - 校验加固：`id = ..`、`id = CON`、大小写重复 id、嵌套同步根、大小写 + `..` 重复同步根、
+      根/状态目录重叠配置都在挂载前被拒绝（退出码 1，无同步根/目录残留）；旧单文件夹 CLI 的根 == 状态目录
+      同样被拒绝，peer 未起时 `--seconds 2` 的旧 CLI 注册/挂载/退出正常。
+    - 跨配置守卫：实例 A 运行时，B（不同配置/folder ID、同同步根）被 `root!` 守卫拒绝，C（同状态目录）被
+      `state!` 守卫拒绝，D（folder ID 仅大小写不同）被 `folder!` 守卫拒绝；A 保持运行、注册表中只剩 A 的
+      同步根，B/C/D 未创建目录；停止 A 后已注销 A 的根并清理目录。
   - 限制：见下「里程碑 8 还没补的」。
 - [ ] 9. 之后：发现 / 中继 / QUIC、其他平台、完整图形界面
 
@@ -321,10 +335,13 @@
   `id/addr/path/peer/dir/cache_mb`，不支持行内注释或每文件夹单独的暂停/认证设置。
 - 暂停/恢复是全局的，不能只暂停某一个文件夹；多文件夹只验证了 2 个文件夹、小文件、本机回环
   （Syncthing loopback），未做并发性能基准（不能据此推断吞吐/公平性）。
-- 单实例锁只在当前会话的 `Local\` 命名空间，按配置路径哈希和 folder ID 哈希区分；不阻止同一配置在
-  另一 Windows 会话中运行；也不做跨用户全局锁。
+- 单实例锁只在当前会话的 `Local\` 命名空间，按规范化后的配置路径、folder ID（不分大小写）、同步根目录和
+  状态目录哈希区分；不阻止同一配置在另一 Windows 会话中运行，也不做跨用户全局锁。
+- 路径比较和守卫键只做词法归一化，不解析符号链接、junction 或 8.3 短路径；通过链接/别名让不同路径指向
+  同一物理目录仍可能绕过重复校验与单实例保护。
 - 开机自启只支持当前用户 `HKCU\...\Run`，没有系统服务、管理员级/所有用户自启；移动 exe 或配置文件后
-  需要重新安装；安装时只解析配置并检查托盘选项，不校验目录/身份或启动进程，卸载不停止正在运行的实例。
+  需要重新安装；安装时只解析配置并检查托盘选项，不检查目录是否存在/身份，也不启动进程，卸载不停止
+  正在运行的实例。
 - `--background` 隐藏控制台未做可视化验证（真机只验证了安装写入的命令与自启注册表值）；后台模式仍无
   日志文件，排查需要以普通方式或 `--tray` 前台启动复现。
 - 托盘的多文件夹「打开 <显示名>」菜单项没有做真实鼠标点击/打开目录自动化验证；暂停/恢复/退出/重连和
@@ -332,5 +349,6 @@
   真正重启 Explorer 的端到端验证仍缺。
 - worker 初始化失败（注册/连接同步根）会置全局 quit 并汇总退出码 1，但尚未单独做真机注入测试，
   也没有跨文件夹回滚（已注册的同步根会保留，依赖下次启动/手工注销）。
-- 重连循环与多文件夹调度仍主要在 `stc-mount` 二进制内，缺自动化 E2E；`stc-sync` 断线仍退出。
+- 重连循环与多文件夹调度仍主要在 `stc-mount` 二进制内，缺自动化 E2E；Windows CI 只跑 clippy 和单测，
+  真实 CFAPI 挂载、托盘交互、登录自启仍需真机验证；`stc-sync` 断线仍退出。
 - 旧客户端数据、旧同步根与既有 `stc-cloud` 文件夹未迁移/未改动；多文件夹配置需要用户自行配对设备。
