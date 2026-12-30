@@ -277,70 +277,83 @@ fn parse_cache_mb(value: &str, line: usize) -> Result<f64, String> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    const TEST_CONFIG_DIR: &str = r"D:\SyncTClientNext\config";
+    #[cfg(not(windows))]
+    const TEST_CONFIG_DIR: &str = "/SyncTClientNext/config";
+
     fn parse(text: &str) -> Result<AppConfig, String> {
-        parse_config(text, Path::new(r"D:\SyncTClientNext\config"))
+        parse_config(text, Path::new(TEST_CONFIG_DIR))
     }
 
     #[test]
     fn parses_multiple_folders_and_defaults() {
-        let cfg = parse(
+        // 配置解析本身跨平台；测试用平台原生绝对路径，Windows 上仍覆盖盘符与反斜杠写法。
+        let (root, sync, sep) = if cfg!(windows) {
+            (r"D:\SyncTClientNext", r"D:\Sync", '\\')
+        } else {
+            ("/SyncTClientNext", "/Sync", '/')
+        };
+        let text = format!(
             r#"
             # 注释
             tray = true
-            state_dir = D:\SyncTClientNext\state
+            state_dir = {root}{sep}state
             cache_mb = 100
 
             [folder "文档"]
             id = docs
             addr = 127.0.0.1:22000
-            path = D:\Sync\文档
+            path = {sync}{sep}文档
 
             [folder "照片"]
             id = photos
             addr = 127.0.0.1:22000
-            path = D:\Sync\照片
-            dir = D:\SyncTClientNext\photos-state
+            path = {sync}{sep}照片
+            dir = {root}{sep}photos-state
             peer = BRYVYRF-CLU6AVO-B35LO2T-5JC65WI-GBGIL5M-CMG7X3L-24ZAOK4-ZNSR6QT
             cache_mb = 0
             "#,
-        )
-        .unwrap();
+        );
+        let cfg = parse(&text).unwrap();
         assert!(cfg.tray);
         assert_eq!(cfg.folders.len(), 2);
         let docs = &cfg.folders[0];
         assert_eq!(docs.label, "文档");
         assert_eq!(docs.id, "docs");
         assert_eq!(docs.addr, "127.0.0.1:22000");
-        assert_eq!(docs.path, Path::new(r"D:\Sync\文档"));
-        assert_eq!(docs.state_dir, Path::new(r"D:\SyncTClientNext\state\docs"));
+        assert_eq!(docs.path, Path::new(sync).join("文档"));
+        assert_eq!(docs.state_dir, Path::new(root).join("state").join("docs"));
         assert_eq!(docs.peer, None);
         assert_eq!(docs.cache_mb, 100.0);
         let photos = &cfg.folders[1];
-        assert_eq!(photos.state_dir, Path::new(r"D:\SyncTClientNext\photos-state"));
+        assert_eq!(photos.state_dir, Path::new(root).join("photos-state"));
         assert!(photos.peer.is_some());
         assert_eq!(photos.cache_mb, 0.0);
     }
 
     #[test]
     fn resolves_relative_paths_against_config_directory() {
-        let cfg = parse(
+        let sep = if cfg!(windows) { '\\' } else { '/' };
+        let text = format!(
             r#"
             tray = false
             state_dir = state
             [folder '测试']
             id = test_docs
             addr = localhost:22000
-            path = data\docs
-            dir = identities\test
+            path = data{sep}docs
+            dir = identities{sep}test
             cache_mb = 1.5
             "#,
-        )
-        .unwrap();
+        );
+        let cfg = parse(&text).unwrap();
         assert!(!cfg.tray);
         let f = &cfg.folders[0];
         assert_eq!(f.label, "测试");
-        assert_eq!(f.path, Path::new(r"D:\SyncTClientNext\config\data\docs"));
-        assert_eq!(f.state_dir, Path::new(r"D:\SyncTClientNext\config\identities\test"));
+        let base = Path::new(TEST_CONFIG_DIR);
+        assert_eq!(f.path, base.join("data").join("docs"));
+        assert_eq!(f.state_dir, base.join("identities").join("test"));
         assert_eq!(f.cache_mb, 1.5);
     }
 
