@@ -7,6 +7,8 @@
 //!   但**用户读占位符触发的按需水合仍会继续**；
 //! - 进度：引擎在每次 `FETCH_DATA` 期间把 `HydrationProgress` 写进共享槽，
 //!   托盘定时读出来刷新 tooltip（暂停时显示「已暂停同步」）；
+//! - Explorer 重启：隐藏窗口收到系统广播的 `TaskbarCreated` 后重新添加图标，
+//!   当前暂停状态 / 水合进度保持；
 //! - 退出：设置退出标志并移除图标，`stc-mount` 的主循环随后收尾断开。
 
 use std::ffi::c_void;
@@ -29,10 +31,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, HMENU, IDI_APPLICATION, LoadIconW,
     MENU_ITEM_FLAGS, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowTextW, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED,
+    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowTextW,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
@@ -61,6 +63,8 @@ struct TrayShared {
     label: String,
     /// 上一次写进 tooltip 的文字；没变化就不重复调 Shell_NotifyIconW。
     last_status: Mutex<String>,
+    /// `RegisterWindowMessageW("TaskbarCreated")` 得到的消息号；Explorer 重启时系统广播它。
+    taskbar_created: u32,
 }
 
 /// 托盘句柄：把控制标志和进度槽交给引擎，退出时停掉托盘线程。
@@ -123,6 +127,10 @@ pub fn start(root: &Path, label: &str) -> Result<TrayHandle, String> {
     let pause = Arc::new(AtomicBool::new(false));
     let quit = Arc::new(AtomicBool::new(false));
     let progress: Arc<Mutex<Option<HydrationProgress>>> = Arc::new(Mutex::new(None));
+    let taskbar_created = register_taskbar_created_message();
+    if taskbar_created == 0 {
+        eprintln!("[托盘] 警告：注册 TaskbarCreated 消息失败，Explorer 重启后图标不会自动恢复");
+    }
     let shared = Arc::new(TrayShared {
         pause: Arc::clone(&pause),
         quit: Arc::clone(&quit),
@@ -130,6 +138,7 @@ pub fn start(root: &Path, label: &str) -> Result<TrayHandle, String> {
         root: root.to_path_buf(),
         label: label.to_owned(),
         last_status: Mutex::new(String::new()),
+        taskbar_created,
     });
 
     {
@@ -231,41 +240,12 @@ fn create_tray(shared: &TrayShared) -> Result<HWND, String> {
         Err(e) => return Err(format!("创建托盘窗口失败：{e}")),
     };
 
-    let icon = match unsafe { LoadIconW(None, IDI_APPLICATION) } {
-        Ok(icon) => icon,
-        Err(e) => {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
-            return Err(format!("加载托盘图标失败：{e}"));
-        }
-    };
-
-    let initial = status_text(&shared.label, shared.pause.load(Ordering::Relaxed), None);
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
-        hWnd: hwnd,
-        uID: TRAY_ICON_ID,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-        uCallbackMessage: WM_TRAY_ICON,
-        hIcon: icon,
-        ..Default::default()
-    };
-    copy_wide(&mut nid.szTip, &initial);
-
-    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
-    if !added {
+    if let Err(e) = add_tray_icon(hwnd, shared) {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
-        return Err("添加托盘图标失败（Shell_NotifyIconW）".to_owned());
+        return Err(e);
     }
-
-    *shared
-        .last_status
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = initial.clone();
-    set_window_title(hwnd, &initial);
 
     let timer = unsafe { SetTimer(Some(hwnd), TRAY_TIMER_ID, TRAY_TIMER_MS, None) };
     if timer == 0 {
@@ -355,7 +335,15 @@ unsafe extern "system" fn wnd_proc(
                 PostQuitMessage(0);
                 LRESULT(0)
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => {
+                if let Some(shared) = active_shared() {
+                    if shared.taskbar_created != 0 && msg == shared.taskbar_created {
+                        handle_taskbar_created(hwnd, &shared);
+                        return LRESULT(0);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
     }
 }
@@ -370,21 +358,66 @@ fn remove_tray_icon(hwnd: HWND) {
     let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
 }
 
-/// 读引擎写入的进度并刷新 tooltip / 隐藏窗口标题。
+/// 添加托盘图标，并把 tooltip / 隐藏窗口标题设成当前状态。
 ///
-/// 隐藏窗口标题与 tooltip 保持同一段文字，既是诊断信息，也让自动化测试能用
-/// `GetWindowTextW` 读到当前状态（真正给用户看的是 tooltip）。
-fn refresh_tooltip(hwnd: HWND, shared: &TrayShared) {
+/// 启动和 Explorer 重启后重建图标共用这一段，确保重建后仍显示暂停/水合状态。
+fn add_tray_icon(hwnd: HWND, shared: &TrayShared) -> Result<(), String> {
+    let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }
+        .map_err(|e| format!("加载托盘图标失败：{e}"))?;
+    let status = current_status(shared);
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY_ICON,
+        hIcon: icon,
+        ..Default::default()
+    };
+    copy_wide(&mut nid.szTip, &status);
+
+    if !unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
+        return Err("添加托盘图标失败（Shell_NotifyIconW）".to_owned());
+    }
+
+    *shared
+        .last_status
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+    set_window_title(hwnd, &status);
+    Ok(())
+}
+
+/// Explorer 重启后会广播 `TaskbarCreated`；旧图标随任务栏一起消失，这里把它重新加回来。
+fn handle_taskbar_created(hwnd: HWND, shared: &TrayShared) {
+    if shared.quit.load(Ordering::Relaxed) {
+        return;
+    }
+    // 先删一次，保证重复广播或旧图标仍在时 NIM_ADD 也能幂等成功。
+    remove_tray_icon(hwnd);
+    match add_tray_icon(hwnd, shared) {
+        Ok(()) => println!("[托盘] Explorer 已重启，图标已重新添加"),
+        Err(e) => eprintln!("[托盘] Explorer 重启后重新添加图标失败：{e}"),
+    }
+}
+
+/// 当前状态文字：暂停优先，其次水合进度，否则空闲。
+fn current_status(shared: &TrayShared) -> String {
+    let paused = shared.pause.load(Ordering::Relaxed);
     let progress = shared
         .progress
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    let status = status_text(
-        &shared.label,
-        shared.pause.load(Ordering::Relaxed),
-        progress.as_ref(),
-    );
+    status_text(&shared.label, paused, progress.as_ref())
+}
+
+/// 读引擎写入的进度并刷新 tooltip / 隐藏窗口标题。
+///
+/// 隐藏窗口标题与 tooltip 保持同一段文字，既是诊断信息，也让自动化测试能用
+/// `GetWindowTextW` 读到当前状态（真正给用户看的是 tooltip）。
+fn refresh_tooltip(hwnd: HWND, shared: &TrayShared) {
+    let status = current_status(shared);
     {
         let mut last = shared
             .last_status
@@ -418,12 +451,7 @@ fn show_menu(hwnd: HWND, shared: &TrayShared) {
         return;
     };
     let paused = shared.pause.load(Ordering::Relaxed);
-    let progress = shared
-        .progress
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    let status = status_text(&shared.label, paused, progress.as_ref());
+    let status = current_status(shared);
 
     append_menu_item(menu, MF_STRING | MF_GRAYED, 0, &status);
     append_menu_item(
@@ -517,6 +545,12 @@ fn clip(text: &str, max_chars: usize) -> String {
     clipped
 }
 
+/// 注册系统广播消息名 `TaskbarCreated`；同一次登录会话里返回的消息号是稳定的。
+fn register_taskbar_created_message() -> u32 {
+    let name = wide_nul("TaskbarCreated");
+    unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
+}
+
 fn wide_nul(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -592,6 +626,17 @@ mod tests {
         assert!(
             (0xDC00..=0xDFFF).contains(&buffer[used - 1]),
             "截断后最后一个码元必须是低代理：{buffer:?}"
+        );
+    }
+
+    #[test]
+    fn taskbar_created_message_is_registered_and_stable() {
+        let message = register_taskbar_created_message();
+        assert_ne!(message, 0, "RegisterWindowMessageW 应返回有效消息号");
+        assert_eq!(
+            message,
+            register_taskbar_created_message(),
+            "同一个消息名应总是得到同一个消息号"
         );
     }
 }

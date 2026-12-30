@@ -155,11 +155,17 @@
   - 退出：托盘「退出」置 quit 标志、移除图标并关窗；`serve_fetch` 循环检查 quit，会中止进行中的水合、
     清空进度并走正常的失败/账本收尾；`run_mount` 约 200ms 内退出，`stc-mount` 等托盘线程结束、断开
     同步根（注册保留）。
+  - Explorer 重启图标恢复：用 `RegisterWindowMessageW("TaskbarCreated")` 注册系统广播；WndProc 默认分支
+    匹配到该消息后先 `NIM_DELETE` 再 `NIM_ADD` 幂等重建图标，tooltip / 窗口标题按当前暂停状态和水合进度
+    重算；正在退出时忽略广播。真机用同一消息号
+    （`RegisterWindowMessageW("TaskbarCreated")` + `PostMessageW` 到托盘隐藏窗口）模拟广播：空闲和暂停
+    各广播一次，均日志 `[托盘] Explorer 已重启，图标已重新添加`，暂停中标题保持 `已暂停同步`，之后恢复
+    与退出命令仍正常，退出 284 ms。为避免打断会话没有真正重启 Explorer。
   - 测试：loopback 新增暂停用例——暂停期间进行中的读和暂停后新发起的读都完成，暂停时对端 IndexUpdate
     不建占位符，恢复后补建；另加退出用例（慢块等待中置 quit，2 秒内中止、报告宿主失败并清空进度槽）；
     慢块心跳用例同时检查共享进度槽在等待时可见、结束后为 `None`。托盘单测覆盖空闲/暂停/进度文字、
-    进度边界与截断、UTF-16 tooltip 缓冲区不切断代理对且始终 NUL 结尾。总计 **64 个测试**
-    （protocol 21、transport 2、identity 3、folder 单元 8、loopback 23、winfs 7）。
+    进度边界与截断、UTF-16 tooltip 缓冲区不切断代理对且始终 NUL 结尾、`TaskbarCreated` 消息注册稳定性。
+    总计 **65 个测试**（protocol 21、transport 2、identity 3、folder 单元 8、loopback 23、winfs 8）。
   - 真机验证（Win11 26300 / release / Syncthing v2.2.0 loopback / 隔离 `stc-tray`）：`--tray` 启动，
     标题初始 `空闲`；托盘暂停后读部分水合的 `paused-read.bin` 4 KiB 成功、哈希一致；暂停时新建 1 MiB
     `paused-local.bin` 8 秒未上传，对端新建并扫描 `remote-paused.txt` 8 秒未在挂载根建占位符；恢复后
@@ -167,9 +173,9 @@
     32 MiB 的 `progress.bin` 4 KiB 并保持句柄触发后台预取时，标题依次出现
     `水合 progress.bin 16% / 37% / 59% / 81%`，关闭句柄后回 `空闲`、全文件 SHA-256 一致。托盘「退出」
     日志 `[托盘] 退出同步`，约 0.3 秒退出、托盘窗口消失、同步根断开。
-  - 限制：只有单托盘/单文件夹，无完整设置页/开机自启；Explorer 重启后图标不会自动重建（未处理
-    `TaskbarCreated`）；真机用托盘窗口消息验证暂停/恢复/退出与状态文字，未自动化真实鼠标点击右键菜单
-    或双击打开目录（菜单命令与 `WM_COMMAND` 共用同一处理函数；双击/菜单项是常规 Win32 调用）。
+  - 限制：只有单托盘/单文件夹，无完整设置页/开机自启；真机用托盘窗口消息验证暂停/恢复/退出与状态文字，
+    未自动化真实鼠标点击右键菜单或双击打开目录（菜单命令与 `WM_COMMAND` 共用同一处理函数；双击/菜单项是
+    常规 Win32 调用）；Explorer 重启用 `TaskbarCreated` 广播模拟，未真正重启 Explorer 做端到端验证。
 - [ ] 7. 之后：发现 / 中继 / QUIC、其他平台、完整图形界面
 
 ## 里程碑 5 还没补的
@@ -180,7 +186,7 @@
 
 ## 里程碑 6 还没补的
 
-- 托盘：Explorer 重启后重建图标（`TaskbarCreated`）；单托盘/单文件夹聚合；开机自启与独立设置界面；
-  真实鼠标右键/双击交互的自动化测试。
+- 托盘：单托盘/单文件夹聚合；开机自启与独立设置界面；真实鼠标右键/双击交互的自动化测试；
+  真正重启 Explorer 的端到端验证（当前用 `TaskbarCreated` 广播模拟）。
 - 暂停期间对端发来的块请求（我们要给对方供块）也会延后，恢复后按队列处理；长时间暂停时对端可能重试，
   尚未专门验证。
