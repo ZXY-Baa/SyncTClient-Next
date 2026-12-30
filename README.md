@@ -3,7 +3,8 @@
 SyncTClient 的跨平台下一代：一个自己实现 BEP 的 Syncthing 扩展客户端。
 
 > 状态：早期开发。已有协议原语、设备身份、握手、双向同步（`stc-sync`），以及 Windows 上的
-> Cloud Files 占位符 + 按需取回 + 最小托盘（`stc-mount`）。对官方 Syncthing v2.2.0 实测。
+> Cloud Files 占位符 + 按需取回 + 最小托盘 + 配置化多文件夹 + 开机自启（`stc-mount`）。
+> 对官方 Syncthing v2.2.0 实测。
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 逻辑结构、边界、不变量
 - [docs/SCOPE.md](docs/SCOPE.md) — v0.1 范围与里程碑
@@ -56,6 +57,64 @@ required 回调重叠。预取失败或取消不会影响已经完成的那次�
 （连接稳定 30 秒后重置退避）；每次重连重新加载索引，并用 ON_DISK 区间恢复水合账本。`--seconds N`
 是挂载后整个运行阶段的时限（包含重连等待），不给或给 0 就一直跑；用托盘「退出」或 Ctrl+C 结束。
 
+### 多文件夹与配置文件（`--config`）
+
+多文件夹用一个配置文件描述，启动后由**一个进程**管理所有文件夹和**一个托盘**：
+
+```text
+# 顶层配置必须写在第一个 [folder] 之前；注释只能整行写（# 或 ;）
+tray = true
+state_dir = D:\SyncTClientNext\state
+cache_mb = 100
+
+[folder "文档"]
+# Syncthing 文件夹 ID；只能英文字母、数字、点、下划线和连字符
+id = docs
+addr = 127.0.0.1:22000
+path = D:\Sync\文档
+# 可选：固定对端 DeviceId
+# peer = <DeviceId>
+# 可选：覆盖顶层 state_dir，给这个文件夹独立身份/状态目录
+# dir = D:\SyncTClientNext\docs-state
+# 可选：覆盖顶层缓存上限（MiB）
+# cache_mb = 200
+
+[folder "照片"]
+id = photos
+addr = 127.0.0.1:22000
+path = D:\Sync\照片
+```
+
+```powershell
+cargo run -p stc-winfs --bin stc-mount -- --config D:\SyncTClientNext\config.conf `
+  [--seconds 60] [--tray] [--background]
+```
+
+- 每个文件夹默认用独立身份/状态目录 `<state_dir>\<id>`（也可用 `dir` 单独指定）。不同文件夹会作为
+  **不同的本机 DeviceId** 出现；启动时会打印每个文件夹的 DeviceId，需要在 Syncthing 对端把对应
+  DeviceId 添加为设备，并只共享给该文件夹。实测官方 Syncthing 会拒绝同一 DeviceId 的第二条连接，
+  所以不能把同一个身份目录分给多个文件夹（`stc-mount` 也会拒绝重复状态目录）。
+- 相对路径以配置文件所在目录为基准；每个 `[folder "显示名"]` 必须有唯一的 `id` 和显示名。
+- 配置文件模式默认显示托盘；`tray = false` 可关闭，`--tray` 强制开启。顶层 `cache_mb` 是所有文件夹的
+  默认缓存上限。`--config` 不能和 `--addr/--dir/--folder/--path/--label/--expect/--cache-mb` 混用。
+- 单实例：同一个配置文件只能运行一个实例（命名互斥量）；每个文件夹 ID 也只能被一个进程挂载。
+  第二个实例会在创建托盘/连接前报「已经有一个 SyncTClient Next 实例在运行」并退出；不同配置且
+  文件夹不重叠的进程可以并存。
+
+### 开机自启与后台运行
+
+```powershell
+# 安装（需要 --config；配置文件里的 tray 要为 true，或同时给 --tray）
+stc-mount --config D:\SyncTClientNext\config.conf --install-autostart
+# 卸载（不需要配置文件）
+stc-mount --uninstall-autostart
+```
+
+- 写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `SyncTClientNext`，命令形如
+  `"<stc-mount.exe>" --config "<配置文件>" --tray --background`；不需要管理员权限，卸载只删除这一项。
+- `--background` 在启动后隐藏控制台窗口；当前日志仍只写 stdout（没有日志文件），所以后台运行时排查问题
+  需要手动用普通方式或 `--tray` 启动复现。移动了 exe 或配置文件后需要重新 `--install-autostart`。
+
 `stc-mount` 用 WinRT 的 `StorageProviderSyncRootManager.Register` 注册同步根
 （ID 形如 `SyncTClientNext!<SID>!<folder>`）。成功后 Explorer 里会有导航栏节点、云状态图标，以及
 「始终保留在此设备上」「释放空间」两个标准右键；WinRT 注册失败才退回 `CfRegisterSyncRoot`
@@ -64,18 +123,22 @@ required 回调重叠。预取失败或取消不会影响已经完成的那次�
 
 ### 托盘与暂停（`--tray`）
 
-加 `--tray` 会显示一个系统托盘图标（不加则保持纯控制台）：
+单文件夹 CLI 加 `--tray` 会显示系统托盘图标（不加则保持纯控制台）；配置文件模式默认显示（见上）：
 
-- 双击图标打开同步文件夹；右键菜单有当前状态、**暂停/恢复同步**、打开同步文件夹、退出。
-- tooltip 显示空闲 / 水合进度（`水合 <文件名> <百分比>`，按文件已水合字节计算）/ `已暂停同步` / `重连中`
-  （优先级：已暂停 > 重连中 > 水合 > 空闲）。
+- 双击图标打开第一个文件夹；右键菜单有当前状态、**暂停/恢复同步**、打开文件夹（多文件夹时每项为「打开 <显示名>」）、退出。
+- tooltip 单文件夹显示空闲 / 水合进度（`水合 <文件名> <百分比>`，按文件已水合字节计算）/ `已暂停同步` / `重连中`
+  （优先级：已暂停 > 重连中 > 水合 > 空闲）。多文件夹聚合显示 `[N 个文件夹] - 空闲`、`已暂停同步`、
+  `重连中 k/N` 或 `水合 <显示名>/<文件名> <百分比>`。
 - **暂停的语义**：停止后台同步——扫描、上传与纳管、对端索引处理（新建/更新占位符）、固定水合、
   驱逐；暂停期间对端新索引先存着，恢复后补处理。**读取占位符不受暂停影响**：已经开始的读和暂停后
   新发起的按需水合都会继续从对端取块，不会把资源管理器挂住。
 - 托盘「退出」会通知引擎收尾（中止正在进行的读请求、断开连接、保留同步根注册）并清理图标。
-- 对端断开或连不上时进程和托盘保持运行并自动重连；tooltip 显示 `重连中`，恢复后回到空闲/进度。
+- 对端断开或连不上时进程和托盘保持运行并自动重连；tooltip 单文件夹显示 `重连中`、多文件夹显示
+  `重连中 k/N`，全部恢复后回到空闲/进度。多文件夹里每个文件夹独立重连，互不阻塞。
 - Explorer 重启后，托盘收到系统广播的 `TaskbarCreated` 会自动把图标加回来，暂停状态和水合进度保持。
-- 当前限制：一个进程只支持单文件夹托盘，没有独立设置界面或开机自启。
+- 当前限制：多文件夹仍是每个文件夹独立 DeviceId（对端要分别配对）；没有完整设置界面、配置热重载或
+  暂停单个文件夹；开机自启只支持当前用户 `HKCU` Run，后台模式没有落盘日志；一个进程一个托盘、单实例
+  按配置和文件夹隔离。
 
 ## 许可证
 

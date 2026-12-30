@@ -49,32 +49,49 @@ const WM_TRAY_ICON: u32 = WM_APP + 1;
 const CMD_OPEN_FOLDER: usize = 1001;
 const CMD_TOGGLE_PAUSE: usize = 1002;
 const CMD_QUIT: usize = 1003;
+/// 多文件夹菜单里「打开 <文件夹>」的起始命令 ID；`1001` 仍兼容单文件夹打开第一个。
+const CMD_OPEN_BASE: usize = 2000;
 
 /// 当前唯一托盘共享状态。WndProc 只能拿到 HWND，通过这个全局表找到状态。
 ///
 /// 同一进程只支持一个托盘（`start` 会拒绝重复启动）。
 static ACTIVE: Mutex<Option<Arc<TrayShared>>> = Mutex::new(None);
 
-struct TrayShared {
-    pause: Arc<AtomicBool>,
-    quit: Arc<AtomicBool>,
+/// 托盘要展示的一个文件夹。
+#[derive(Debug, Clone)]
+pub struct TrayFolderSpec {
+    pub label: String,
+    pub root: PathBuf,
+}
+
+struct TrayFolder {
+    label: String,
+    root: PathBuf,
     /// 连接断开、正在重连（由 `stc-mount` 设置）；暂停状态优先显示。
     reconnecting: Arc<AtomicBool>,
     progress: Arc<Mutex<Option<HydrationProgress>>>,
-    root: PathBuf,
-    label: String,
+}
+
+struct TrayShared {
+    pause: Arc<AtomicBool>,
+    quit: Arc<AtomicBool>,
+    folders: Vec<TrayFolder>,
     /// 上一次写进 tooltip 的文字；没变化就不重复调 Shell_NotifyIconW。
     last_status: Mutex<String>,
     /// `RegisterWindowMessageW("TaskbarCreated")` 得到的消息号；Explorer 重启时系统广播它。
     taskbar_created: u32,
 }
 
-/// 托盘句柄：把控制标志和进度槽交给引擎，退出时停掉托盘线程。
+struct TrayFolderState {
+    reconnecting: Arc<AtomicBool>,
+    progress: Arc<Mutex<Option<HydrationProgress>>>,
+}
+
+/// 托盘句柄：把全局暂停/退出标志和每个文件夹的进度/重连槽交给引擎，退出时停掉托盘线程。
 pub struct TrayHandle {
     pause: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
-    reconnecting: Arc<AtomicBool>,
-    progress: Arc<Mutex<Option<HydrationProgress>>>,
+    folders: Vec<TrayFolderState>,
     /// HWND 是窗口线程的指针；转成 isize 存在这里，避免给 TrayHandle 加平台约束。
     hwnd: isize,
     join: Option<JoinHandle<()>>,
@@ -93,16 +110,38 @@ impl TrayHandle {
         Arc::clone(&self.quit)
     }
 
-    /// 引擎写入当前水合进度的共享槽。
     #[must_use]
-    pub fn progress_slot(&self) -> Arc<Mutex<Option<HydrationProgress>>> {
-        Arc::clone(&self.progress)
+    pub fn folder_count(&self) -> usize {
+        self.folders.len()
     }
 
-    /// `stc-mount` 设置的重连标志：连接断开 / 等待重试时为 true，连接恢复后清掉。
+    /// 第 `index` 个文件夹的水合进度共享槽。
+    #[must_use]
+    pub fn folder_progress(&self, index: usize) -> Option<Arc<Mutex<Option<HydrationProgress>>>> {
+        self.folders
+            .get(index)
+            .map(|folder| Arc::clone(&folder.progress))
+    }
+
+    /// 第 `index` 个文件夹的重连标志。
+    #[must_use]
+    pub fn folder_reconnect(&self, index: usize) -> Option<Arc<AtomicBool>> {
+        self.folders
+            .get(index)
+            .map(|folder| Arc::clone(&folder.reconnecting))
+    }
+
+    /// 单文件夹兼容：第一个文件夹的水合进度共享槽。
+    #[must_use]
+    pub fn progress_slot(&self) -> Arc<Mutex<Option<HydrationProgress>>> {
+        self.folder_progress(0)
+            .unwrap_or_else(|| Arc::new(Mutex::new(None)))
+    }
+
+    /// 单文件夹兼容：第一个文件夹的重连标志。
     #[must_use]
     pub fn reconnect_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.reconnecting)
+        self.folder_reconnect(0).unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
     }
 
     /// 移除托盘图标并等待托盘线程结束。可以重复调用（`Drop` 也会兜底）。
@@ -129,25 +168,46 @@ impl Drop for TrayHandle {
     }
 }
 
-/// 启动托盘。`root` 是「打开同步文件夹」要打开的本机目录，`label` 用于提示文字。
-///
-/// 返回前已经创建好图标并进入消息循环；失败时不会留下半成品图标。
+/// 启动单文件夹托盘（兼容入口）。`root` 是「打开同步文件夹」要打开的本机目录。
 pub fn start(root: &Path, label: &str) -> Result<TrayHandle, String> {
+    start_multi(&[TrayFolderSpec {
+        label: label.to_owned(),
+        root: root.to_path_buf(),
+    }])
+}
+
+/// 启动一个托盘管理多个文件夹（至少一个）。每个文件夹有独立的进度/重连槽，
+/// 暂停/退出是全局的。返回前已经创建好图标并进入消息循环。
+pub fn start_multi(folders: &[TrayFolderSpec]) -> Result<TrayHandle, String> {
+    if folders.is_empty() {
+        return Err("托盘至少需要一个文件夹".to_owned());
+    }
     let pause = Arc::new(AtomicBool::new(false));
     let quit = Arc::new(AtomicBool::new(false));
-    let reconnecting = Arc::new(AtomicBool::new(false));
-    let progress: Arc<Mutex<Option<HydrationProgress>>> = Arc::new(Mutex::new(None));
     let taskbar_created = register_taskbar_created_message();
     if taskbar_created == 0 {
         eprintln!("[托盘] 警告：注册 TaskbarCreated 消息失败，Explorer 重启后图标不会自动恢复");
     }
+    let mut shared_folders = Vec::with_capacity(folders.len());
+    let mut handle_folders = Vec::with_capacity(folders.len());
+    for folder in folders {
+        let reconnecting = Arc::new(AtomicBool::new(false));
+        let progress: Arc<Mutex<Option<HydrationProgress>>> = Arc::new(Mutex::new(None));
+        shared_folders.push(TrayFolder {
+            label: folder.label.clone(),
+            root: folder.root.clone(),
+            reconnecting: Arc::clone(&reconnecting),
+            progress: Arc::clone(&progress),
+        });
+        handle_folders.push(TrayFolderState {
+            reconnecting,
+            progress,
+        });
+    }
     let shared = Arc::new(TrayShared {
         pause: Arc::clone(&pause),
         quit: Arc::clone(&quit),
-        reconnecting: Arc::clone(&reconnecting),
-        progress: Arc::clone(&progress),
-        root: root.to_path_buf(),
-        label: label.to_owned(),
+        folders: shared_folders,
         last_status: Mutex::new(String::new()),
         taskbar_created,
     });
@@ -177,12 +237,18 @@ pub fn start(root: &Path, label: &str) -> Result<TrayHandle, String> {
 
     match ready_rx.recv() {
         Ok(Ok(hwnd)) => {
-            println!("[托盘] 图标已创建（双击打开同步文件夹，右键可暂停/恢复/退出）");
+            let count = folders.len();
+            if count == 1 {
+                println!("[托盘] 图标已创建（双击打开同步文件夹，右键可暂停/恢复/退出）");
+            } else {
+                println!(
+                    "[托盘] 图标已创建（{count} 个文件夹；双击打开第一个，右键可暂停/恢复/打开/退出）"
+                );
+            }
             Ok(TrayHandle {
                 pause,
                 quit,
-                reconnecting,
-                progress,
+                folders: handle_folders,
                 hwnd,
                 join: Some(join),
             })
@@ -315,7 +381,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                     WM_LBUTTONDBLCLK => {
                         if let Some(shared) = active_shared() {
-                            open_folder(&shared);
+                            open_folder(&shared, 0);
                         }
                     }
                     _ => {}
@@ -413,16 +479,33 @@ fn handle_taskbar_created(hwnd: HWND, shared: &TrayShared) {
     }
 }
 
-/// 当前状态文字：暂停优先，其次水合进度，否则空闲。
+/// 当前状态文字。单文件夹保持原来的格式；多文件夹聚合为「N 个文件夹」。
 fn current_status(shared: &TrayShared) -> String {
     let paused = shared.pause.load(Ordering::Relaxed);
-    let reconnecting = shared.reconnecting.load(Ordering::Relaxed);
-    let progress = shared
-        .progress
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    status_text(&shared.label, paused, reconnecting, progress.as_ref())
+    if shared.folders.len() == 1 {
+        let folder = &shared.folders[0];
+        let reconnecting = folder.reconnecting.load(Ordering::Relaxed);
+        let progress = folder
+            .progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        return status_text(&folder.label, paused, reconnecting, progress.as_ref());
+    }
+    let states: Vec<(&str, bool, Option<HydrationProgress>)> = shared
+        .folders
+        .iter()
+        .map(|folder| {
+            let reconnecting = folder.reconnecting.load(Ordering::Relaxed);
+            let progress = folder
+                .progress
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            (folder.label.as_str(), reconnecting, progress)
+        })
+        .collect();
+    aggregate_status(&states, paused)
 }
 
 /// 读引擎写入的进度并刷新 tooltip / 隐藏窗口标题。
@@ -477,7 +560,14 @@ fn show_menu(hwnd: HWND, shared: &TrayShared) {
             "暂停同步"
         },
     );
-    append_menu_item(menu, MF_STRING, CMD_OPEN_FOLDER, "打开同步文件夹");
+    if shared.folders.len() == 1 {
+        append_menu_item(menu, MF_STRING, CMD_OPEN_FOLDER, "打开同步文件夹");
+    } else {
+        for (index, folder) in shared.folders.iter().enumerate() {
+            let text = format!("打开 {}", clip(&folder.label, 32));
+            append_menu_item(menu, MF_STRING, CMD_OPEN_BASE + index, &text);
+        }
+    }
     append_menu_item(menu, MF_SEPARATOR, 0, "");
     append_menu_item(menu, MF_STRING, CMD_QUIT, "退出");
 
@@ -499,7 +589,8 @@ fn append_menu_item(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) 
 
 fn handle_command(hwnd: HWND, command: usize, shared: &TrayShared) {
     match command {
-        CMD_OPEN_FOLDER => open_folder(shared),
+        CMD_OPEN_FOLDER => open_folder(shared, 0),
+        command if command >= CMD_OPEN_BASE => open_folder(shared, command - CMD_OPEN_BASE),
         CMD_TOGGLE_PAUSE => {
             let paused = !shared.pause.load(Ordering::Relaxed);
             shared.pause.store(paused, Ordering::Relaxed);
@@ -519,9 +610,13 @@ fn handle_command(hwnd: HWND, command: usize, shared: &TrayShared) {
     }
 }
 
-fn open_folder(shared: &TrayShared) {
-    match Command::new("explorer.exe").arg(&shared.root).spawn() {
-        Ok(_) => println!("[托盘] 打开同步文件夹：{}", shared.root.display()),
+fn open_folder(shared: &TrayShared, index: usize) {
+    let Some(folder) = shared.folders.get(index) else {
+        eprintln!("[托盘] 打开同步文件夹失败：没有第 {index} 个文件夹");
+        return;
+    };
+    match Command::new("explorer.exe").arg(&folder.root).spawn() {
+        Ok(_) => println!("[托盘] 打开同步文件夹：{}", folder.root.display()),
         Err(e) => eprintln!("[托盘] 打开同步文件夹失败：{e}"),
     }
 }
@@ -544,18 +639,52 @@ fn status_text(
         return format!("SyncTClient Next [{label}] - 重连中");
     }
     if let Some(progress) = progress {
-        let total = progress.total.max(0);
-        let done = progress.done.clamp(0, total);
-        let percent = if total > 0 {
-            done.saturating_mul(100) / total
-        } else {
-            0
-        };
-        let base = progress.name.rsplit('/').next().unwrap_or(&progress.name);
-        let name = clip(base, 40);
+        let name = clip(progress_base_name(progress), 40);
+        let percent = progress_percent(progress);
         return format!("SyncTClient Next [{label}] - 水合 {name} {percent}%");
     }
     format!("SyncTClient Next [{label}] - 空闲")
+}
+
+fn progress_percent(progress: &HydrationProgress) -> i64 {
+    let total = progress.total.max(0);
+    let done = progress.done.clamp(0, total);
+    if total > 0 {
+        done.saturating_mul(100) / total
+    } else {
+        0
+    }
+}
+
+fn progress_base_name(progress: &HydrationProgress) -> &str {
+    progress.name.rsplit('/').next().unwrap_or(&progress.name)
+}
+
+/// 多文件夹时聚合显示：暂停 > 重连中（计数）> 第一个正在水合的文件夹 > 空闲。
+fn aggregate_status(
+    folders: &[(&str, bool, Option<HydrationProgress>)],
+    paused: bool,
+) -> String {
+    let count = folders.len();
+    let prefix = format!("SyncTClient Next [{count} 个文件夹]");
+    if paused {
+        return format!("{prefix} - 已暂停同步");
+    }
+    let reconnecting = folders
+        .iter()
+        .filter(|(_, reconnecting, _)| *reconnecting)
+        .count();
+    if reconnecting > 0 {
+        return format!("{prefix} - 重连中 {reconnecting}/{count}");
+    }
+    if let Some((label, _, Some(progress))) = folders
+        .iter()
+        .find(|(_, _, progress)| progress.is_some())
+    {
+        let name = clip(&format!("{label}/{}", progress_base_name(progress)), 44);
+        return format!("{prefix} - 水合 {name} {}%", progress_percent(progress));
+    }
+    format!("{prefix} - 空闲")
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
@@ -630,6 +759,35 @@ mod tests {
         assert!(
             paused.contains("已暂停同步"),
             "暂停状态优先于重连中：{paused}"
+        );
+    }
+
+    #[test]
+    fn aggregate_status_shows_counts_reconnecting_and_progress() {
+        let progress = HydrationProgress {
+            name: "dir/big.bin".to_owned(),
+            done: 50,
+            total: 100,
+        };
+        let reconnecting = [("文档", false, None), ("照片", true, None)];
+        assert_eq!(
+            aggregate_status(&reconnecting, false),
+            "SyncTClient Next [2 个文件夹] - 重连中 1/2"
+        );
+        assert_eq!(
+            aggregate_status(&reconnecting, true),
+            "SyncTClient Next [2 个文件夹] - 已暂停同步"
+        );
+        let hydrating = [
+            ("文档", false, None),
+            ("照片", false, Some(progress.clone())),
+        ];
+        let text = aggregate_status(&hydrating, false);
+        assert!(text.contains("水合 照片/big.bin 50%"), "{text}");
+        let idle = [("文档", false, None), ("照片", false, None)];
+        assert_eq!(
+            aggregate_status(&idle, false),
+            "SyncTClient Next [2 个文件夹] - 空闲"
         );
     }
 
