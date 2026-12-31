@@ -17,6 +17,9 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
 use windows::core::PCWSTR;
 
+/// 启动时日志达到这个大小就先轮转成 `<日志>.old`（只保留一份旧日志）。
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
 /// 持有后台日志文件句柄；程序退出前一直保持打开，Drop 时关闭。
 pub struct BackgroundLog {
     handle: HANDLE,
@@ -60,16 +63,69 @@ pub fn default_log_path(config: Option<&Path>, state_dir: Option<&Path>) -> Opti
     None
 }
 
-/// 打开 `path`（追加写入）并把 stdout/stderr 都重定向过去。
-pub fn redirect_to_file(path: &Path) -> Result<BackgroundLog, String> {
-    let absolute = std::path::absolute(path)
-        .map_err(|e| format!("日志路径不对（{}）：{e}", path.display()))?;
-    if let Some(parent) = absolute.parent() {
+fn rotated_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".old");
+    PathBuf::from(name)
+}
+
+fn ensure_parent(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("创建日志目录失败（{}）：{e}", parent.display()))?;
         }
     }
+    Ok(())
+}
+
+/// 启动时若 `path` 已有 `max_bytes` 或更大，就把它改名为 `<path>.old`（覆盖旧的 `.old`）。
+/// 文件不存在、未达阈值或改名失败时不删除原日志，由调用方决定是否继续追加。
+fn rotate_if_needed(path: &Path, max_bytes: u64) -> std::io::Result<bool> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if metadata.len() < max_bytes {
+        return Ok(false);
+    }
+    let old = rotated_path(path);
+    match std::fs::remove_file(&old) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::rename(path, old)?;
+    Ok(true)
+}
+
+/// 安装自启前检查显式指定的日志路径：父目录能创建、文件能以追加方式打开。
+pub fn check_writable(path: &Path) -> Result<(), String> {
+    let absolute = std::path::absolute(path)
+        .map_err(|e| format!("日志路径不对（{}）：{e}", path.display()))?;
+    ensure_parent(&absolute)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&absolute)
+        .map_err(|e| format!("后台日志不可写（{}）：{e}", absolute.display()))?;
+    Ok(())
+}
+
+/// 打开 `path`（追加写入）并把 stdout/stderr 都重定向过去。
+pub fn redirect_to_file(path: &Path) -> Result<BackgroundLog, String> {
+    let absolute = std::path::absolute(path)
+        .map_err(|e| format!("日志路径不对（{}）：{e}", path.display()))?;
+    ensure_parent(&absolute)?;
+    let rotation_notice = match rotate_if_needed(&absolute, MAX_LOG_BYTES) {
+        Ok(true) => Some(format!(
+            "[日志] 旧日志已轮转到 {}",
+            rotated_path(&absolute).display()
+        )),
+        Ok(false) => None,
+        Err(e) => Some(format!("[日志] 轮转旧日志失败，继续追加：{e}")),
+    };
     let wide: Vec<u16> = OsStr::new(&absolute)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -99,6 +155,9 @@ pub fn redirect_to_file(path: &Path) -> Result<BackgroundLog, String> {
         }
         return Err(format!("重定向标准错误失败（{}）：{e}", absolute.display()));
     }
+    if let Some(notice) = rotation_notice {
+        eprintln!("{notice}");
+    }
     Ok(BackgroundLog {
         handle,
         path: absolute,
@@ -127,5 +186,45 @@ mod tests {
         let log = default_log_path(Some(config), None).expect("相对配置也应能推导日志路径");
         assert!(log.is_absolute());
         assert!(log.ends_with("relative.conf.log"));
+    }
+
+    #[test]
+    fn rotation_keeps_one_old_log_and_skips_small_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "stc-logging-rotate-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("sync.log");
+        let old = rotated_path(&log);
+        std::fs::write(&log, b"0123456789").unwrap();
+        std::fs::write(&old, b"older").unwrap();
+        assert!(rotate_if_needed(&log, 10).unwrap());
+        assert!(!log.exists());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "0123456789");
+
+        std::fs::write(&log, b"tiny").unwrap();
+        assert!(!rotate_if_needed(&log, 100).unwrap());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "tiny");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "0123456789");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_writable_creates_parent_and_rejects_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "stc-logging-check-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("logs").join("sync.log");
+        check_writable(&log).expect("新日志路径应可写");
+        assert!(log.exists());
+        let as_dir = dir.join("a-directory");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        assert!(check_writable(&as_dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

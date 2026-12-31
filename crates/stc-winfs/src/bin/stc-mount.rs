@@ -280,6 +280,12 @@ fn windows_main() -> ExitCode {
                 },
                 None => None,
             };
+            if let Some(log) = &log_abs {
+                if let Err(e) = logging::check_writable(log) {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            }
             let mut command = format!(
                 "\"{}\" --config \"{}\" --tray --background",
                 exe.display(),
@@ -331,7 +337,8 @@ fn windows_main() -> ExitCode {
             std::process::id(),
             log.path().display()
         );
-        autostart::hide_console_window();
+        let console = autostart::hide_console_window();
+        println!("[后台] {console}");
         Some(log)
     } else {
         None
@@ -778,6 +785,14 @@ fn run_folder_worker(
                     return Err(format!("注册同步根失败：{e2}"));
                 }
             }
+        }
+        #[cfg(debug_assertions)]
+        if std::env::var("STC_TEST_FAIL_CONNECT_WORKER").ok().as_deref()
+            == Some(target.folder.as_str())
+        {
+            eprintln!("{prefix}连接同步根失败：测试注入");
+            controls.quit.store(true, Ordering::Relaxed);
+            return Err("连接同步根失败：测试注入".to_owned());
         }
         match cfapi::connect_sync_root(&target.root) {
             Ok(mount) => mount,

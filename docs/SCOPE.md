@@ -152,8 +152,8 @@
       已排队的大 required 重叠、重复下载。大范围顺序读不预取时回调数仍为 9 次。
     - 测试：新增 Optional 规划单测 5 个（整块上限、提示末尾截断、跳过已水合块、空/已覆盖/预算不足、required
       阈值门控），以及 3 个 loopback 用例（小读触发预取、顺序大读抑制小回调预取、预取块全部报错时 required 仍
-    成功且 `host.failed=0`）。总计 **90 个测试**（protocol 21、transport 2、identity 3、folder 单元 13、
-    loopback 26、winfs 25；其中 winfs 含配置解析 7、路径规范化 3、单实例 2、日志 2、托盘 6、CFAPI 4、
+    成功且 `host.failed=0`）。总计 **92 个测试**（protocol 21、transport 2、identity 3、folder 单元 13、
+    loopback 26、winfs 27；其中 winfs 含配置解析 7、路径规范化 3、单实例 2、日志 4、托盘 6、CFAPI 4、
     stc-mount 1）。
     - 真机验证（Win11 26300、release、Syncthing v2.2.0 loopback、隔离 `stc-opt`）：
       - 32 MiB 全量顺序读（`read.ps1`：open/read/close）：9 次 `FETCH_DATA`、0 次预取；551–566 ms
@@ -194,9 +194,9 @@
     不建占位符，恢复后补建；另加退出用例（慢块等待中置 quit，2 秒内中止、报告宿主失败并清空进度槽）；
     慢块心跳用例同时检查共享进度槽在等待时可见、结束后为 `None`。托盘单测覆盖空闲/暂停/进度文字、
     进度边界与截断、UTF-16 tooltip 缓冲区不切断代理对且始终 NUL 结尾、`TaskbarCreated` 消息注册稳定性。
-    加上 Optional 预取的 5 个规划单测和 3 个 loopback 用例，以及托盘重连状态单测，总计 **90 个测试**
-    （protocol 21、transport 2、identity 3、folder 单元 13、loopback 26、winfs 25；其中 winfs 含配置解析 7、
-    路径规范化 3、单实例 2、日志 2、托盘 6、CFAPI 4、stc-mount 1）。
+    加上 Optional 预取的 5 个规划单测和 3 个 loopback 用例，以及托盘重连状态单测，总计 **92 个测试**
+    （protocol 21、transport 2、identity 3、folder 单元 13、loopback 26、winfs 27；其中 winfs 含配置解析 7、
+    路径规范化 3、单实例 2、日志 4、托盘 6、CFAPI 4、stc-mount 1）。
   - 真机验证（Win11 26300 / release / Syncthing v2.2.0 loopback / 隔离 `stc-tray`）：`--tray` 启动，
     标题初始 `空闲`；托盘暂停后读部分水合的 `paused-read.bin` 4 KiB 成功、哈希一致；暂停时新建 1 MiB
     `paused-local.bin` 8 秒未上传，对端新建并扫描 `remote-paused.txt` 8 秒未在挂载根建占位符；恢复后
@@ -232,8 +232,8 @@
     - 对端仍不可达时用 `--tray --seconds 3` 启动：约 3817 ms（挂载 + 3 秒时限）后自动退出并清理托盘/断开
       同步根，不再继续重试。
   - 测试：transport 的握手用例改用 `connect_with_timeout`；托盘新增 `重连中` 状态与暂停优先级单测。
-    总计 **90 个测试**（protocol 21、transport 2、identity 3、folder 单元 13、loopback 26、winfs 25；
-    其中 winfs 含配置解析 7、路径规范化 3、单实例 2、日志 2、托盘 6、CFAPI 4、stc-mount 1）。
+    总计 **92 个测试**（protocol 21、transport 2、identity 3、folder 单元 13、loopback 26、winfs 27；
+    其中 winfs 含配置解析 7、路径规范化 3、单实例 2、日志 4、托盘 6、CFAPI 4、stc-mount 1）。
   - 限制：重连循环在 `stc-mount` 二进制内，尚无独立自动化测试（目前靠真机手工验证）；DNS 解析没有单独
     超时；重连会重建 `FolderSync`，内存态靠 ON_DISK/扫描恢复；`stc-sync` 仍是断线即退出；
     配置化/多文件夹/自启动/单实例已由里程碑 8 完成。
@@ -272,20 +272,23 @@
     `"<exe>" --config "<绝对配置路径>" --tray --background [--log-file "<绝对日志路径>"]`；要求 `--config` 且有效托盘开启
     （`config.tray || --tray`）。`--uninstall-autostart` 只删该值（不存在也成功），不需要配置或单实例锁；
     只写当前用户 Run，不需要管理员权限，不动其它启动项。`--background` 用 `GetConsoleWindow` +
-    `ShowWindow(SW_HIDE)` 隐藏控制台；安装成功后打印后台日志路径（指定 `--log-file` 时并写入自启命令）。
+    `ShowWindow(SW_HIDE)` 隐藏控制台，并把 `IsWindowVisible` 自检结果写进日志；安装成功打印后台日志路径
+    （指定 `--log-file` 时先检查可写并写入自启命令）。
   - 后台日志（`stc-winfs::logging`，Windows-only）：`--background` 在解析配置前用 `CreateFileW` 打开追加日志、
     `SetStdHandle` 重定向 stdout/stderr，因此配置错误、守卫冲突、同步根/连接失败和 worker panic 都落盘。
     配置模式默认 `<配置文件绝对路径>.log`，旧 CLI 默认 `<状态目录>\stc-mount.log`，`--log-file` 覆盖；
-    默认路径打不开时退回 `%TEMP%\SyncTClientNext.log`。每次启动写带版本/pid/路径的标记；不自动轮转。
-    `--log-file` 必须和 `--background`（或 `--install-autostart`）一起用；前台运行仍只输出到控制台。
+    默认路径打不开时退回 `%TEMP%\SyncTClientNext.log`。每次启动写带版本/pid/路径的标记；如果已有日志
+    ≥5 MiB，先改名为 `<日志>.old`（只保留一份旧日志）再新建；安装自启指定 `--log-file` 时先 `check_writable`。
+    控制台自检结果写为 `[后台] 控制台窗口已隐藏`（或没有控制台窗口）。`--log-file` 必须和 `--background`
+    （或 `--install-autostart`）一起用；前台运行仍只输出到控制台。
   - 失败收尾：worker 线程闭包用 `catch_unwind` 捕获 panic 并置全局 quit；初始化失败/panic 时其它 worker
     在 100ms 检查点内退出、断开同步根，主线程 join 后关闭托盘并以退出码 1 结束。连接同步根失败路径
-    不再调用会删除占位符的 `CfUnregisterSyncRoot`；**失败收尾不自动注销已注册的同步根**（保留给下次启动刷新，必要时
-    手工清理）。debug 构建提供 `STC_TEST_FAIL_WORKER` / `STC_TEST_PANIC_WORKER` 故障注入钩子，release
-    构建不包含。
-  - 测试：winfs 从 9 增至 25（库 24：配置解析 7、路径规范化 3、单实例 2、日志 2、托盘 6、CFAPI 4；
-    另有 stc-mount 二进制 panic 单测 1）；总计 **90 个测试**（protocol 21、transport 2、identity 3、
-    folder 单元 13、loopback 26、winfs 25）。
+    不再调用会删除占位符的 `CfUnregisterSyncRoot`；**失败收尾不自动注销已注册的同步根**（保留给下次启动刷新，
+    必要时手工清理）。debug 构建提供 `STC_TEST_FAIL_WORKER` / `STC_TEST_PANIC_WORKER` /
+    `STC_TEST_FAIL_CONNECT_WORKER`（注册成功后强制连接失败）故障注入钩子，release 构建不包含。
+  - 测试：winfs 从 9 增至 27（库 26：配置解析 7、路径规范化 3、单实例 2、日志 4、托盘 6、CFAPI 4；
+    另有 stc-mount 二进制 panic 单测 1）；总计 **92 个测试**（protocol 21、transport 2、identity 3、
+    folder 单元 13、loopback 26、winfs 27）。
   - CI：GitHub Actions 从仅 `ubuntu-latest` 改为 `ubuntu-latest` + `windows-latest` 矩阵
     （`fail-fast: false`），两个平台都跑 `cargo clippy --workspace --all-targets -- -D warnings` 和
     `cargo test --workspace`；Windows 专属的 winfs/CFAPI/托盘/互斥/日志/panic 单测进入自动门禁。
@@ -318,6 +321,16 @@
       退出码 1，日志含 panic、`文件夹 [FailPanicB] 失败：工作线程 panic`、A 的同步根断开与摘要；B 初始化
       失败时约 3.2s 退出码 1，日志含注入错误、A 的断开与摘要。两次都只有 A 的同步根保留（未自动注销），
       随后手工注销并清理目录。
+    - 日志轮转与安装校验：预置 5 MiB+100 B 的旧日志和旧 `.old`，后台启动后旧日志改名为 `.old`
+      （5,242,980 B），新日志首行 `[日志] 旧日志已轮转到 ...old` 并正常记录启动/挂载/退出；自启安装
+      指定 `--log-file` 但父路径不可创建时退出 1、报创建日志目录失败，且注册表未写入（前后均 absent）。
+    - 模拟自启命令与隐藏控制台：读取 Run 注册表里安装的完整命令（release、tray=true、peer 未起），用
+      `CreateProcessW` + `CREATE_NEW_CONSOLE` 启动；日志写入 `[后台] 控制台窗口已隐藏`（进程内
+      `GetConsoleWindow` + `ShowWindow` + `IsWindowVisible` 自检），托盘窗口出现，发送 `WM_COMMAND 1003`
+      后正常退出并记录挂载/断开/摘要；随后卸载自启、注销根并清理目录（真实注销/登录未测试）。
+    - 连接失败注入（debug，`STC_TEST_FAIL_CONNECT_WORKER=...B`，`--seconds 30`）：A 先挂载；B 完成 WinRT
+      注册后注入连接失败，约 3.8s 退出码 1，日志含 `连接同步根失败：测试注入`、A 断开与摘要；A/B 两个
+      同步根都保持注册（确认不再调用会删占位符的注销），随后手工注销并清理。
     - 校验加固：`id = ..`、`id = CON`、大小写重复 id、嵌套同步根、大小写 + `..` 重复同步根、
       根/状态目录重叠配置都在挂载前被拒绝（退出码 1，无同步根/目录残留）；旧单文件夹 CLI 的根 == 状态目录
       同样被拒绝，peer 未起时 `--seconds 2` 的旧 CLI 注册/挂载/退出正常。
@@ -362,17 +375,17 @@
 - 路径比较和守卫键只做词法归一化，不解析符号链接、junction 或 8.3 短路径；通过链接/别名让不同路径指向
   同一物理目录仍可能绕过重复校验与单实例保护。
 - 开机自启只支持当前用户 `HKCU\...\Run`，没有系统服务、管理员级/所有用户自启；移动 exe 或配置文件后
-  需要重新安装；安装时只解析配置并检查托盘选项，不检查目录是否存在/身份，也不启动进程，卸载不停止
-  正在运行的实例。
-- 后台日志追加写入、不自动轮转；真正的 Windows 登录触发自启和隐藏控制台仍未做端到端验证（当前通过
-  `--background` 手动启动、注册表值和日志落盘验证）。`--log-file` 只用于后台模式或写入自启命令，前台
-  运行仍只写控制台。
+  需要重新安装；安装时只解析配置、检查托盘选项和显式 `--log-file` 可写性，不检查目录是否存在/身份，
+  也不启动进程，卸载不停止正在运行的实例。
+- 后台日志在启动时按 5 MiB 轮转到 `.old`（只保留一份旧日志，运行中不轮转）；真正的 Windows 注销/登录
+  触发未测试，当前用 Run 注册表中的完整命令模拟启动并做进程内窗口隐藏自检，未做真实桌面目视验证。
+  `--log-file` 只用于后台模式或写入自启命令，前台仍只写控制台。
 - 托盘的多文件夹「打开 <显示名>」菜单项没有做真实鼠标点击/打开目录自动化验证；暂停/恢复/退出/重连和
   聚合状态用托盘隐藏窗口消息与标题验证（与菜单共用 `WM_COMMAND` 处理函数）。真实鼠标右键/双击与
   真正重启 Explorer 的端到端验证仍缺。
 - 部分失败时**不自动注销已注册的同步根**（注销会删除占位符），保留给下次启动刷新，必要时需手工注销；
-  worker 故障收尾是用 debug 构建的故障注入钩子验证的（注入点在挂载前，兄弟 worker 已挂载），release 不含
-  钩子；真实 CFAPI 注册/连接失败仍未单独注入，只验证了注入的初始化失败和 panic 路径。
+  debug 构建的故障注入覆盖挂载前初始化失败/panic 与注册后连接同步根失败，release 不含钩子；未覆盖真实
+  CFAPI 返回错误或挂载后运行中 panic。
 - 重连循环与多文件夹调度仍主要在 `stc-mount` 二进制内，缺自动化 E2E；Windows CI 只跑 clippy 和单测，
   真实 CFAPI 挂载、托盘交互、登录自启仍需真机验证；`stc-sync` 断线仍退出。
 - 旧客户端数据、旧同步根与既有 `stc-cloud` 文件夹未迁移/未改动；多文件夹配置需要用户自行配对设备。

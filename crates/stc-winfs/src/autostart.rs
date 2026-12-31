@@ -9,7 +9,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_HIDE, ShowWindow};
 use windows::core::PCWSTR;
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -100,12 +100,18 @@ pub fn uninstall() -> Result<bool, String> {
     }
 }
 
-/// 隐藏当前控制台窗口（给 `--background` / 开机自启动用；进程仍在跑，日志仍写 stdout）。
-pub fn hide_console_window() {
+/// 隐藏当前控制台窗口（给 `--background` / 开机自启动用），并返回给后台日志的自检说明。
+pub fn hide_console_window() -> &'static str {
     let hwnd = unsafe { GetConsoleWindow() };
-    if !hwnd.0.is_null() {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
+    if hwnd.0.is_null() {
+        return "当前进程没有控制台窗口";
+    }
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    if unsafe { IsWindowVisible(hwnd).as_bool() } {
+        "控制台窗口仍可见（隐藏失败）"
+    } else {
+        "控制台窗口已隐藏"
     }
 }
